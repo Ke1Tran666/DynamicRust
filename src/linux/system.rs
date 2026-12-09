@@ -14,6 +14,7 @@ pub struct GpuStat {
     pub util_percent: u8,
     pub mem_used_gb: f32,
     pub mem_total_gb: f32,
+    #[allow(dead_code)]
     pub is_dedicated: bool,
 }
 

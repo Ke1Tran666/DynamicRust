@@ -562,8 +562,7 @@ impl UiState {
     /// True when the compact pill would otherwise fall back to the empty/idle state
     /// (no visible media in idle, no lyric pill, and no right-side compact widgets).
     fn is_idle_brand_pill(&self) -> bool {
-        !(self.config.show_media_in_idle && self.media.has_session)
-            && !self.is_lyric_pill_active()
+        !(self.is_lyric_pill_active() || (self.config.show_media_in_idle && self.media.has_session))
             && self.idle_metrics.right_total <= 0.5
     }
 
@@ -983,6 +982,7 @@ impl UiState {
             && !(self.taskbar_dedup_active() && self.taskbar_presence.has_mic_privacy)
     }
 
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub fn set_taskbar_presence(&mut self, presence: TaskbarPresence) {
         if self.taskbar_presence != presence {
             self.taskbar_presence = presence;
@@ -990,6 +990,7 @@ impl UiState {
         }
     }
 
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub fn on_vpn_update(&mut self, snap: VpnSnapshot) {
         self.vpn = snap;
         if self.vpn_selected_country != "AUTO" && !self.vpn.countries.is_empty() {

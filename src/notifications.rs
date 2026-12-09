@@ -1658,7 +1658,7 @@ pub fn is_native_toast_popup_window(hwnd: HWND) -> bool {
         if GetWindowRect(hwnd, &mut rc).is_ok() {
             let w = rc.right - rc.left;
             let h = rc.bottom - rc.top;
-            if w < 40 || w > 680 || h < 20 || h > 520 {
+            if !(40..=680).contains(&w) || !(20..=520).contains(&h) {
                 return false;
             }
         }

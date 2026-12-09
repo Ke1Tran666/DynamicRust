@@ -60,6 +60,7 @@ pub struct GpuStat {
     pub util_percent: u8,
     pub mem_used_gb: f32,
     pub mem_total_gb: f32,
+    #[allow(dead_code)]
     pub is_dedicated: bool,
 }
 
@@ -957,13 +958,16 @@ impl PdhApi {
             let collect = GetProcAddress(module, s!("PdhCollectQueryData"))?;
             let get_array = GetProcAddress(module, s!("PdhGetFormattedCounterArrayW"))?;
             let close_query = GetProcAddress(module, s!("PdhCloseQuery"))?;
+            type FarProc = unsafe extern "system" fn() -> isize;
             Some(Self {
                 module,
-                open_query: std::mem::transmute(open_query),
-                add_english_counter: std::mem::transmute(add_english_counter),
-                collect: std::mem::transmute(collect),
-                get_array: std::mem::transmute(get_array),
-                close_query: std::mem::transmute(close_query),
+                open_query: std::mem::transmute::<FarProc, FnPdhOpenQueryW>(open_query),
+                add_english_counter: std::mem::transmute::<FarProc, FnPdhAddEnglishCounterW>(
+                    add_english_counter,
+                ),
+                collect: std::mem::transmute::<FarProc, FnPdhCollectQueryData>(collect),
+                get_array: std::mem::transmute::<FarProc, FnPdhGetFormattedCounterArrayW>(get_array),
+                close_query: std::mem::transmute::<FarProc, FnPdhCloseQuery>(close_query),
             })
         }
     }

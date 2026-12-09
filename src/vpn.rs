@@ -1,6 +1,11 @@
+#![cfg_attr(not(target_os = "windows"), allow(dead_code))]
+
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
+
+pub type VpnCountrySummary = (String, String, usize);
+pub type VpnDirectory = (Vec<VpnServer>, Vec<VpnCountrySummary>);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VpnServer {
@@ -11,6 +16,7 @@ pub struct VpnServer {
     pub ping_ms: u32,
     pub speed_mbps: u32,
     pub score: u64,
+    #[allow(dead_code)]
     pub ovpn_b64: String,
 }
 
@@ -36,7 +42,7 @@ pub struct VpnSnapshot {
     pub loading_servers: bool,
     pub servers: Vec<VpnServer>,
     /// `(country_code, country_name, server_count)` sorted by best relay score.
-    pub countries: Vec<(String, String, usize)>,
+    pub countries: Vec<VpnCountrySummary>,
 }
 
 #[derive(Debug, Clone)]
@@ -60,7 +66,7 @@ impl VpnController {
 
 /// Parses VPNGate's official CSV feed (`https://www.vpngate.net/api/iphone/`) into clean,
 /// deduplicated, score-ranked relay servers (up to 8 best relays per country).
-pub fn parse_vpngate_csv(raw: &str) -> (Vec<VpnServer>, Vec<(String, String, usize)>) {
+pub fn parse_vpngate_csv(raw: &str) -> VpnDirectory {
     let mut by_ip: HashMap<String, VpnServer> = HashMap::new();
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -400,7 +406,7 @@ mod platform {
         (String::new(), String::new())
     }
 
-    fn fetch_vpngate_servers() -> Result<(Vec<VpnServer>, Vec<(String, String, usize)>), String> {
+    fn fetch_vpngate_servers() -> Result<VpnDirectory, String> {
         let body = http_get("www.vpngate.net", 443, "/api/iphone/", true, 8000)
             .or_else(|_| http_get("www.vpngate.net", 80, "/api/iphone/", false, 8000))?;
         let parsed = parse_vpngate_csv(&body);
