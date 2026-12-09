@@ -17,6 +17,7 @@ pub struct NotifBanner {
     pub target_hwnd: isize,
     pub app_match_hint: String,
     pub unread_count: u32,
+    pub silent: bool,
 }
 
 pub struct NotificationController {
@@ -274,6 +275,7 @@ pub fn start_notification_service(
                             target_hwnd: 0,
                             app_match_hint,
                             unread_count: 0,
+                            silent: false,
                         };
                         if let Ok(mut g) = latest_bg.lock() {
                             *g = Some(banner);

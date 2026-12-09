@@ -39,6 +39,19 @@
 
 ---
 
+> **Community Fork Notice (GPL-3.0 Attribution)**  
+> This repository is an **unofficial community fork / custom build** based on **[Rustamic (Dynamic Rust)](https://github.com/AndrewQng/DynamicRust)** originally created by **AndrewNg (AndrewQng)** (Copyright © 2026 AndrewNg).  
+> It is distributed under the same **GNU General Public License v3.0 (`GPL-3.0-only`)** — see [LICENSE](LICENSE) and [NOTICE](NOTICE). This fork is **not** an official Rustamic release.
+>
+> **Modifications in this fork (2026-12-09)** *(xem chi tiết tại [CHANGELOG.md](CHANGELOG.md))*:
+> - **Multi-GPU System Monitor & Balanced Perf UI**: Detects all physical GPUs (iGPU + dGPU) via DXGI + Windows PDH (`%` load & VRAM GB) with dynamic height and even `14 DIP` outer/inner spacing.
+> - **Native Windows Toast Suppression & Notifications Page**: Automatically suppresses duplicate native Windows toast popups (configurable via Studio toggle) and adds a dedicated **Notifications** page with 25-item history, click-to-open, per-item dismiss, and Clear All.
+> - **Taskbar-Left Auto-Dock & Locked Deduplication**: Dragging the Island onto the taskbar docks cleanly to `taskbar-left`; while locked inside the taskbar, inspects live taskbar items (Clock, Battery, Mic/Camera privacy, CPU/RAM) and hides duplicated widgets on the Island until unlocked or dragged away.
+> - **Standalone Built-in VPN Page**: 100% standalone (no Cloudflare WARP app required) using Windows built-in SSTP/L2TP (`rasdial`) + live VPNGate servers, with `AUTO` fastest-route failover, Country & specific Server IP picker, and live public IP display.
+> - **Cleaner Utility Bar**: Displays the Audio Output (headphone/speaker) button only on the Media page and hides it on other expanded pages.
+
+---
+
 ## 🖼️ Preview
 
 <div align="center">

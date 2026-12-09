@@ -89,6 +89,7 @@ pub struct AppConfig {
     pub ghost_mode: bool,           // exclude Island from screenshots / screen capture
     pub show_privacy_dots: bool,    // show green (camera) / orange (mic) privacy dots
     pub show_notifications: bool,   // show Dynamic Island popups for IG/FB/Messenger/Windows toasts
+    pub hide_native_notifications: bool, // suppress default Windows toast popups when captured by Island
     pub notif_duration_ms: u32,     // 2000..15000ms auto-dismiss delay for notifications
     pub start_with_windows: bool,   // launch automatically on Windows login
     pub language: String,           // "en" | "vi" | "zh"
@@ -171,6 +172,7 @@ impl Default for AppConfig {
             ghost_mode: false,
             show_privacy_dots: true,
             show_notifications: true,
+            hide_native_notifications: true,
             notif_duration_ms: 5000,
             start_with_windows: false,
             language: "en".to_string(),

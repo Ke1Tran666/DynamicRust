@@ -553,7 +553,11 @@ impl CoreRuntime {
                 UiEffect::PasteFocusedField
                 | UiEffect::CopyText(_)
                 | UiEffect::SpotifyConnect
-                | UiEffect::SpotifyDisconnect => {}
+                | UiEffect::SpotifyDisconnect
+                | UiEffect::VpnRefresh
+                | UiEffect::VpnConnectAuto
+                | UiEffect::VpnConnectServer(_)
+                | UiEffect::VpnDisconnect => {}
             }
         }
     }

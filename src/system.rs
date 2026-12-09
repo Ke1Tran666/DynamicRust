@@ -1,13 +1,18 @@
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use windows::core::{implement, w, PCWSTR};
+use windows::core::{implement, s, w, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, BOOL, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, FILETIME,
-    GENERIC_READ, HANDLE, HWND, LPARAM, RECT, S_OK, WPARAM,
+    CloseHandle, FreeLibrary, BOOL, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP,
+    DRAGDROP_S_USEDEFAULTCURSORS, FILETIME, GENERIC_READ, HANDLE, HMODULE, HWND, LPARAM, RECT,
+    S_OK, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
@@ -24,6 +29,7 @@ use windows::Win32::System::Com::{
     COINIT_MULTITHREADED,
 };
 use windows::Win32::System::IO::DeviceIoControl;
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Ole::{
     DoDragDrop, IDropSource, IDropSource_Impl, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK,
 };
@@ -49,6 +55,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct GpuStat {
+    pub name: String,
+    pub util_percent: u8,
+    pub mem_used_gb: f32,
+    pub mem_total_gb: f32,
+    pub is_dedicated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct SystemStats {
     pub has_battery: bool,
     pub battery_percent: u8,
@@ -57,6 +72,7 @@ pub struct SystemStats {
     pub ram_percent: u8,
     pub ram_used_gb: f32,
     pub ram_total_gb: f32,
+    pub gpus: Vec<GpuStat>,
     pub camera_active: bool,
     pub mic_active: bool,
 }
@@ -71,6 +87,7 @@ impl Default for SystemStats {
             ram_percent: 0,
             ram_used_gb: 0.0,
             ram_total_gb: 0.0,
+            gpus: Vec::new(),
             camera_active: false,
             mic_active: false,
         }
@@ -788,6 +805,394 @@ pub fn start_file_drag_out(path: &str) -> bool {
     }
 }
 
+struct GpuAdapterInfo {
+    luid: u64,
+    name: String,
+    dedicated_total_gb: f32,
+    shared_total_gb: f32,
+    is_dedicated: bool,
+}
+
+fn clean_gpu_name(raw: &str) -> String {
+    let cleaned = raw
+        .replace("(R)", "")
+        .replace("(TM)", "")
+        .replace("®", "")
+        .replace("™", "");
+    let mut out = String::with_capacity(cleaned.len());
+    let mut prev_sp = false;
+    for ch in cleaned.trim().chars() {
+        if ch.is_whitespace() {
+            if !prev_sp {
+                out.push(' ');
+                prev_sp = true;
+            }
+        } else {
+            out.push(ch);
+            prev_sp = false;
+        }
+    }
+    out
+}
+
+fn enumerate_hardware_gpus() -> Vec<GpuAdapterInfo> {
+    let mut out = Vec::new();
+    let mut seen_luids = Vec::new();
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+            return out;
+        };
+        let mut idx = 0u32;
+        while let Ok(adapter) = factory.EnumAdapters1(idx) {
+            idx += 1;
+            let Ok(desc) = adapter.GetDesc1() else {
+                continue;
+            };
+            if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+                continue;
+            }
+            let luid = ((desc.AdapterLuid.HighPart as u32 as u64) << 32)
+                | (desc.AdapterLuid.LowPart as u64);
+            if seen_luids.contains(&luid) {
+                continue;
+            }
+            seen_luids.push(luid);
+
+            let end = desc
+                .Description
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(desc.Description.len());
+            let raw_name = String::from_utf16_lossy(&desc.Description[..end]);
+            let name = clean_gpu_name(&raw_name);
+            let ded_bytes = desc.DedicatedVideoMemory as f64;
+            let shr_bytes = desc.SharedSystemMemory as f64;
+            let is_dedicated = desc.DedicatedVideoMemory >= 512 * 1024 * 1024;
+            out.push(GpuAdapterInfo {
+                luid,
+                name: if name.is_empty() {
+                    format!("GPU {}", out.len())
+                } else {
+                    name
+                },
+                dedicated_total_gb: (ded_bytes / (1024.0 * 1024.0 * 1024.0)) as f32,
+                shared_total_gb: (shr_bytes / (1024.0 * 1024.0 * 1024.0)) as f32,
+                is_dedicated,
+            });
+        }
+    }
+    out
+}
+
+/// Parses `luid_0xHHHHHHHH_0xLLLLLLLL` from a Windows PDH GPU counter instance name.
+fn parse_pdh_gpu_luid(instance: &str) -> Option<u64> {
+    let pos = instance.find("luid_0x")?;
+    let rest = &instance[pos + 7..];
+    let sep = rest.find("_0x")?;
+    let high = u32::from_str_radix(&rest[..sep], 16).ok()?;
+    let low_part = &rest[sep + 3..];
+    let low_hex: String = low_part
+        .chars()
+        .take_while(|c| c.is_ascii_hexdigit())
+        .collect();
+    let low = u32::from_str_radix(&low_hex, 16).ok()?;
+    Some(((high as u64) << 32) | (low as u64))
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+union PdhFmtCounterValueU {
+    long_value: i32,
+    double_value: f64,
+    large_value: i64,
+    ptr_value: *const c_void,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct PdhFmtCounterValue {
+    c_status: u32,
+    _pad: u32,
+    value: PdhFmtCounterValueU,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct PdhFmtCounterValueItemW {
+    sz_name: *const u16,
+    fmt_value: PdhFmtCounterValue,
+}
+
+type FnPdhOpenQueryW = unsafe extern "system" fn(*const u16, usize, *mut isize) -> u32;
+type FnPdhAddEnglishCounterW =
+    unsafe extern "system" fn(isize, *const u16, usize, *mut isize) -> u32;
+type FnPdhCollectQueryData = unsafe extern "system" fn(isize) -> u32;
+type FnPdhGetFormattedCounterArrayW = unsafe extern "system" fn(
+    isize,
+    u32,
+    *mut u32,
+    *mut u32,
+    *mut PdhFmtCounterValueItemW,
+) -> u32;
+type FnPdhCloseQuery = unsafe extern "system" fn(isize) -> u32;
+
+const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
+const PDH_MORE_DATA: u32 = 0x8000_07D2;
+
+struct PdhApi {
+    module: HMODULE,
+    open_query: FnPdhOpenQueryW,
+    add_english_counter: FnPdhAddEnglishCounterW,
+    collect: FnPdhCollectQueryData,
+    get_array: FnPdhGetFormattedCounterArrayW,
+    close_query: FnPdhCloseQuery,
+}
+
+impl PdhApi {
+    fn load() -> Option<Self> {
+        unsafe {
+            let module = LoadLibraryW(w!("pdh.dll")).ok()?;
+            let open_query = GetProcAddress(module, s!("PdhOpenQueryW"))?;
+            let add_english_counter = GetProcAddress(module, s!("PdhAddEnglishCounterW"))?;
+            let collect = GetProcAddress(module, s!("PdhCollectQueryData"))?;
+            let get_array = GetProcAddress(module, s!("PdhGetFormattedCounterArrayW"))?;
+            let close_query = GetProcAddress(module, s!("PdhCloseQuery"))?;
+            Some(Self {
+                module,
+                open_query: std::mem::transmute(open_query),
+                add_english_counter: std::mem::transmute(add_english_counter),
+                collect: std::mem::transmute(collect),
+                get_array: std::mem::transmute(get_array),
+                close_query: std::mem::transmute(close_query),
+            })
+        }
+    }
+}
+
+impl Drop for PdhApi {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = FreeLibrary(self.module);
+        }
+    }
+}
+
+/// Multi-GPU live telemetry sampler using DXGI (all physical adapters) + `pdh.dll`
+/// (`\GPU Engine(*)\Utilization Percentage` & `\GPU Adapter Memory(*)\Dedicated/Shared Usage`),
+/// matching Windows Task Manager across Intel, AMD & NVIDIA GPUs with zero external tools!
+struct GpuSampler {
+    adapters: Vec<GpuAdapterInfo>,
+    pdh: Option<PdhApi>,
+    query: isize,
+    util_counter: isize,
+    ded_counter: isize,
+    shr_counter: isize,
+    seeded: bool,
+    buf: Vec<u8>,
+}
+
+impl GpuSampler {
+    fn new() -> Self {
+        let adapters = enumerate_hardware_gpus();
+        let mut s = Self {
+            adapters,
+            pdh: None,
+            query: 0,
+            util_counter: 0,
+            ded_counter: 0,
+            shr_counter: 0,
+            seeded: false,
+            buf: Vec::new(),
+        };
+        if s.adapters.is_empty() {
+            return s;
+        }
+        if let Some(pdh) = PdhApi::load() {
+            unsafe {
+                let mut query: isize = 0;
+                if (pdh.open_query)(std::ptr::null(), 0, &mut query) == 0 && query != 0 {
+                    let mut util_c: isize = 0;
+                    let mut ded_c: isize = 0;
+                    let mut shr_c: isize = 0;
+                    let _ = (pdh.add_english_counter)(
+                        query,
+                        w!(r"\GPU Engine(*)\Utilization Percentage").as_ptr(),
+                        0,
+                        &mut util_c,
+                    );
+                    let _ = (pdh.add_english_counter)(
+                        query,
+                        w!(r"\GPU Adapter Memory(*)\Dedicated Usage").as_ptr(),
+                        0,
+                        &mut ded_c,
+                    );
+                    let _ = (pdh.add_english_counter)(
+                        query,
+                        w!(r"\GPU Adapter Memory(*)\Shared Usage").as_ptr(),
+                        0,
+                        &mut shr_c,
+                    );
+                    let _ = (pdh.collect)(query);
+                    s.query = query;
+                    s.util_counter = util_c;
+                    s.ded_counter = ded_c;
+                    s.shr_counter = shr_c;
+                    s.pdh = Some(pdh);
+                }
+            }
+        }
+        s
+    }
+
+    fn read_counter_array(&mut self, counter: isize) -> Vec<(String, f64)> {
+        let mut results = Vec::new();
+        let Some(ref pdh) = self.pdh else {
+            return results;
+        };
+        if counter == 0 {
+            return results;
+        }
+        unsafe {
+            let mut buf_size: u32 = 0;
+            let mut item_count: u32 = 0;
+            let st = (pdh.get_array)(
+                counter,
+                PDH_FMT_DOUBLE,
+                &mut buf_size,
+                &mut item_count,
+                std::ptr::null_mut(),
+            );
+            if st != PDH_MORE_DATA || buf_size == 0 {
+                return results;
+            }
+            let needed = buf_size as usize;
+            if self.buf.len() < needed {
+                self.buf.resize(needed, 0);
+            }
+            let mut actual_size = self.buf.len() as u32;
+            let mut actual_count: u32 = 0;
+            let ptr = self.buf.as_mut_ptr() as *mut PdhFmtCounterValueItemW;
+            if (pdh.get_array)(
+                counter,
+                PDH_FMT_DOUBLE,
+                &mut actual_size,
+                &mut actual_count,
+                ptr,
+            ) != 0
+            {
+                return results;
+            }
+            let count = (actual_count as usize)
+                .min(self.buf.len() / std::mem::size_of::<PdhFmtCounterValueItemW>());
+            for i in 0..count {
+                let item = *ptr.add(i);
+                if item.fmt_value.c_status != 0 || item.sz_name.is_null() {
+                    continue;
+                }
+                let mut len = 0usize;
+                while len < 512 && *item.sz_name.add(len) != 0 {
+                    len += 1;
+                }
+                let name = String::from_utf16_lossy(std::slice::from_raw_parts(item.sz_name, len));
+                let val = item.fmt_value.value.double_value;
+                if val.is_finite() && val >= 0.0 {
+                    results.push((name, val));
+                }
+            }
+        }
+        results
+    }
+
+    fn sample(&mut self) -> Vec<GpuStat> {
+        if self.adapters.is_empty() {
+            return Vec::new();
+        }
+        if let Some(ref pdh) = self.pdh {
+            if self.query != 0 {
+                unsafe {
+                    let _ = (pdh.collect)(self.query);
+                }
+            }
+        }
+
+        // Sum utilization across all processes per (LUID, engine), then take MAX across engines per GPU
+        // (exact same aggregation Windows Task Manager uses!).
+        let mut engine_sums: HashMap<(u64, String), f64> = HashMap::new();
+        let mut gpu_util: HashMap<u64, f64> = HashMap::new();
+        if self.seeded {
+            for (inst, val) in self.read_counter_array(self.util_counter) {
+                if let Some(luid) = parse_pdh_gpu_luid(&inst) {
+                    let eng_key = inst
+                        .find("_phys_")
+                        .map(|p| inst[p..].to_string())
+                        .unwrap_or_else(|| inst.clone());
+                    *engine_sums.entry((luid, eng_key)).or_insert(0.0) += val;
+                }
+            }
+            for ((luid, _), sum) in engine_sums {
+                let entry = gpu_util.entry(luid).or_insert(0.0);
+                if sum > *entry {
+                    *entry = sum;
+                }
+            }
+        }
+        self.seeded = true;
+
+        let mut ded_used: HashMap<u64, f64> = HashMap::new();
+        for (inst, val) in self.read_counter_array(self.ded_counter) {
+            if let Some(luid) = parse_pdh_gpu_luid(&inst) {
+                *ded_used.entry(luid).or_insert(0.0) += val;
+            }
+        }
+        let mut shr_used: HashMap<u64, f64> = HashMap::new();
+        for (inst, val) in self.read_counter_array(self.shr_counter) {
+            if let Some(luid) = parse_pdh_gpu_luid(&inst) {
+                *shr_used.entry(luid).or_insert(0.0) += val;
+            }
+        }
+
+        const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+        self.adapters
+            .iter()
+            .map(|a| {
+                let util = gpu_util
+                    .get(&a.luid)
+                    .copied()
+                    .unwrap_or(0.0)
+                    .round()
+                    .clamp(0.0, 100.0) as u8;
+                let ded_gb = (ded_used.get(&a.luid).copied().unwrap_or(0.0) / GB) as f32;
+                let shr_gb = (shr_used.get(&a.luid).copied().unwrap_or(0.0) / GB) as f32;
+                let (mem_used_gb, mem_total_gb) = if a.is_dedicated {
+                    (ded_gb.min(a.dedicated_total_gb), a.dedicated_total_gb)
+                } else {
+                    let used = if shr_gb > 0.01 { shr_gb } else { ded_gb };
+                    (used.min(a.shared_total_gb), a.shared_total_gb)
+                };
+                GpuStat {
+                    name: a.name.clone(),
+                    util_percent: util,
+                    mem_used_gb,
+                    mem_total_gb,
+                    is_dedicated: a.is_dedicated,
+                }
+            })
+            .collect()
+    }
+}
+
+impl Drop for GpuSampler {
+    fn drop(&mut self) {
+        if let Some(ref pdh) = self.pdh {
+            if self.query != 0 {
+                unsafe {
+                    let _ = (pdh.close_query)(self.query);
+                }
+            }
+        }
+    }
+}
+
 pub fn start_system_monitor(
     hwnd_raw: isize,
     msg_id: u32,
@@ -815,6 +1220,7 @@ pub fn start_system_monitor(
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             }
             let mut sampler = CpuSampler::default();
+            let mut gpu_sampler: Option<GpuSampler> = None;
             let mut audio_enum: Option<IMMDeviceEnumerator> = None;
             let mut audio_enum_tried = false;
             let mut reg_watcher: Option<ConsentRegWatcher> = None;
@@ -834,6 +1240,7 @@ pub fn start_system_monitor(
 
                 if !want_sys && prev_want_sys {
                     sampler = CpuSampler::default();
+                    gpu_sampler = None;
                 }
                 prev_want_sys = want_sys;
 
@@ -870,12 +1277,16 @@ pub fn start_system_monitor(
                     } else {
                         (false, 100, true)
                     };
-                    let (cpu_percent, ram_percent, ram_used_gb, ram_total_gb) = if want_sys {
+                    let (cpu_percent, ram_percent, ram_used_gb, ram_total_gb, gpus) = if want_sys {
                         let cpu = sampler.sample_percent();
                         let (rp, ru, rt) = read_memory();
-                        (cpu, rp, ru, rt)
+                        if gpu_sampler.is_none() {
+                            gpu_sampler = Some(GpuSampler::new());
+                        }
+                        let gpus = gpu_sampler.as_mut().map(|g| g.sample()).unwrap_or_default();
+                        (cpu, rp, ru, rt, gpus)
                     } else {
-                        (0, 0, 0.0, 0.0)
+                        (0, 0, 0.0, 0.0, Vec::new())
                     };
                     let (camera_active, mic_active) = if want_priv {
                         let priv_interval = if reg_watcher.is_some() { 15 } else { 3 };
@@ -904,6 +1315,7 @@ pub fn start_system_monitor(
                         ram_percent,
                         ram_used_gb,
                         ram_total_gb,
+                        gpus,
                         camera_active,
                         mic_active,
                     };
@@ -963,5 +1375,27 @@ pub fn start_system_monitor(
         active_flag,
         battery_flag,
         privacy_flag,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_pdh_gpu_luid_and_cleans_gpu_name() {
+        assert_eq!(
+            parse_pdh_gpu_luid("pid_1234_luid_0x00000000_0x00012A4B_phys_0_eng_0_engtype_3D"),
+            Some(0x0001_2A4B)
+        );
+        assert_eq!(
+            parse_pdh_gpu_luid("luid_0x00000001_0x0000ABCD_phys_0"),
+            Some(0x0000_0001_0000_ABCD)
+        );
+        assert_eq!(parse_pdh_gpu_luid("invalid_instance"), None);
+        assert_eq!(
+            clean_gpu_name("Intel(R) Iris(R) Xe Graphics (TM)"),
+            "Intel Iris Xe Graphics"
+        );
     }
 }

@@ -7,6 +7,7 @@ use crate::notifications::NotifBanner;
 use crate::perf::HardwareProfile;
 use crate::renderer::{DecodedArt, NativeRenderer, Rgba, TextAlign};
 use crate::system::SystemStats;
+use crate::vpn::{VpnServer, VpnSnapshot, VpnStatus};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub const CANVAS_W: f32 = 640.0;
@@ -51,6 +52,32 @@ pub enum ExpandedPanel {
     Focus,
     Shelf,
     Perf,
+    Notifications,
+    Vpn,
+}
+
+#[derive(Debug, Clone)]
+pub struct NotifHistoryItem {
+    pub banner: NotifBanner,
+    pub received_at: Instant,
+    pub time_label: String,
+    pub unread: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct TaskbarPresence {
+    /// True when the Dynamic Island is currently positioned inside a Windows Taskbar band.
+    pub docked_in_taskbar: bool,
+    /// True when the inspected taskbar currently displays a clock/date widget.
+    pub has_clock: bool,
+    /// True when the inspected taskbar currently displays a battery/power indicator.
+    pub has_battery: bool,
+    /// True when the inspected taskbar currently displays a microphone privacy icon.
+    pub has_mic_privacy: bool,
+    /// True when the inspected taskbar currently displays a camera privacy icon.
+    pub has_camera_privacy: bool,
+    /// True when the inspected taskbar currently displays CPU/RAM telemetry.
+    pub has_sys_stats: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -155,8 +182,21 @@ pub enum WidgetAction {
     ToggleBattery,
     TogglePrivacyDots,
     ToggleNotifications,
+    ToggleHideNativeNotifications,
     OpenNotif,
     DismissNotif,
+    NotifOpenItem(usize),
+    NotifRemoveItem(usize),
+    NotifClearAll,
+    VpnToggleConnect,
+    VpnSwitchNow,
+    VpnRefresh,
+    VpnSelectAuto,
+    VpnSelectCountry(String),
+    VpnCountryPagePrev,
+    VpnCountryPageNext,
+    VpnPrevServer,
+    VpnNextServer,
     ToggleFullscreenHide,
     ToggleGhostMode,
     ToggleStartWithWindows,
@@ -204,6 +244,10 @@ pub enum UiEffect {
     CopyText(String),
     SpotifyConnect,
     SpotifyDisconnect,
+    VpnRefresh,
+    VpnConnectAuto,
+    VpnConnectServer(VpnServer),
+    VpnDisconnect,
 }
 
 #[derive(Default)]
@@ -251,6 +295,16 @@ pub struct UiState {
     pub volume_hud_until: Option<Instant>,
     pub active_notif: Option<NotifBanner>,
     pub notif_until: Option<Instant>,
+    pub notif_history: Vec<NotifHistoryItem>,
+    pub notif_scroll_y: f32,
+    pub notif_max_scroll: f32,
+    pub notif_panel_rect: RectF,
+    pub taskbar_presence: TaskbarPresence,
+    pub vpn: VpnSnapshot,
+    pub vpn_selected_country: String,
+    pub vpn_selected_server_idx: usize,
+    pub vpn_country_page: usize,
+    pub vpn_initialized: bool,
     pub idle_trim_at: Option<Instant>,
 
     // Animated spring values (logical px)
@@ -384,6 +438,21 @@ impl UiState {
             volume_hud_until: None,
             active_notif: None,
             notif_until: None,
+            notif_history: Vec::new(),
+            notif_scroll_y: 0.0,
+            notif_max_scroll: 0.0,
+            notif_panel_rect: RectF {
+                x: 0.0,
+                y: 0.0,
+                w: 0.0,
+                h: 0.0,
+            },
+            taskbar_presence: TaskbarPresence::default(),
+            vpn: VpnSnapshot::default(),
+            vpn_selected_country: "AUTO".to_string(),
+            vpn_selected_server_idx: 0,
+            vpn_country_page: 0,
+            vpn_initialized: false,
             idle_trim_at: None,
             cur_w: 170.0,
             cur_h: 38.0,
@@ -835,10 +904,147 @@ impl UiState {
         if !self.config.show_notifications {
             return;
         }
-        let dur_ms = self.config.notif_duration_ms.clamp(2000, 15000) as u64;
-        self.active_notif = Some(banner);
-        self.notif_until = Some(Instant::now() + std::time::Duration::from_millis(dur_ms));
+        let now = Instant::now();
+        let viewing_notifs =
+            self.show_now_playing() && self.expanded_panel == ExpandedPanel::Notifications;
+
+        let is_dup = self.notif_history.iter().take(4).any(|item| {
+            item.banner.app_name == banner.app_name
+                && item.banner.title == banner.title
+                && item.banner.body == banner.body
+                && (banner.silent || now.duration_since(item.received_at) < std::time::Duration::from_secs(2))
+        });
+
+        if !is_dup {
+            self.notif_history.insert(
+                0,
+                NotifHistoryItem {
+                    banner: banner.clone(),
+                    received_at: now,
+                    time_label: format_clock_now(self.config.clock_24h),
+                    unread: !banner.silent && !viewing_notifs,
+                },
+            );
+            if self.notif_history.len() > 25 {
+                self.notif_history.truncate(25);
+            }
+        }
+
+        if !banner.silent {
+            let dur_ms = self.config.notif_duration_ms.clamp(2000, 15000) as u64;
+            self.active_notif = Some(banner);
+            self.notif_until = Some(now + std::time::Duration::from_millis(dur_ms));
+        }
         self.dirty = true;
+    }
+
+    pub fn mark_notifications_read(&mut self) {
+        for item in &mut self.notif_history {
+            item.unread = false;
+        }
+    }
+
+    /// Taskbar deduplication is active ONLY when the Island is both inside the taskbar
+    /// AND locked (`lock_position == true`). Unlocking or dragging out reverts immediately.
+    #[inline]
+    pub fn taskbar_dedup_active(&self) -> bool {
+        self.taskbar_presence.docked_in_taskbar && self.config.lock_position
+    }
+
+    #[inline]
+    pub fn eff_show_clock(&self) -> bool {
+        self.config.show_clock && !(self.taskbar_dedup_active() && self.taskbar_presence.has_clock)
+    }
+
+    #[inline]
+    pub fn eff_show_battery(&self) -> bool {
+        self.config.show_battery
+            && self.stats.has_battery
+            && !(self.taskbar_dedup_active() && self.taskbar_presence.has_battery)
+    }
+
+    #[inline]
+    pub fn eff_show_sys_stats(&self) -> bool {
+        self.config.show_sys_stats
+            && !(self.taskbar_dedup_active() && self.taskbar_presence.has_sys_stats)
+    }
+
+    #[inline]
+    pub fn eff_show_camera_dot(&self) -> bool {
+        self.config.show_privacy_dots
+            && self.stats.camera_active
+            && !(self.taskbar_dedup_active() && self.taskbar_presence.has_camera_privacy)
+    }
+
+    #[inline]
+    pub fn eff_show_mic_dot(&self) -> bool {
+        self.config.show_privacy_dots
+            && self.stats.mic_active
+            && !(self.taskbar_dedup_active() && self.taskbar_presence.has_mic_privacy)
+    }
+
+    pub fn set_taskbar_presence(&mut self, presence: TaskbarPresence) {
+        if self.taskbar_presence != presence {
+            self.taskbar_presence = presence;
+            self.dirty = true;
+        }
+    }
+
+    pub fn on_vpn_update(&mut self, snap: VpnSnapshot) {
+        self.vpn = snap;
+        if self.vpn_selected_country != "AUTO" && !self.vpn.countries.is_empty() {
+            let exists = self
+                .vpn
+                .countries
+                .iter()
+                .any(|(c, _, _)| c == &self.vpn_selected_country);
+            if !exists {
+                self.vpn_selected_country = "AUTO".to_string();
+                self.vpn_selected_server_idx = 0;
+            }
+        }
+        let srv_cnt = self.vpn_servers_for_selected_country().len();
+        if srv_cnt == 0 || self.vpn_selected_server_idx >= srv_cnt {
+            self.vpn_selected_server_idx = 0;
+        }
+        self.dirty = true;
+    }
+
+    pub fn vpn_servers_for_selected_country(&self) -> Vec<&VpnServer> {
+        if self.vpn_selected_country == "AUTO" {
+            return Vec::new();
+        }
+        self.vpn
+            .servers
+            .iter()
+            .filter(|s| s.country_code == self.vpn_selected_country)
+            .collect()
+    }
+
+    pub fn vpn_selected_server(&self) -> Option<VpnServer> {
+        let list = self.vpn_servers_for_selected_country();
+        if list.is_empty() {
+            None
+        } else {
+            let idx = self.vpn_selected_server_idx.min(list.len() - 1);
+            Some(list[idx].clone())
+        }
+    }
+
+    fn vpn_target_differs_from_active(&self) -> bool {
+        if self.vpn.status != VpnStatus::Connected {
+            return false;
+        }
+        if self.vpn_selected_country == "AUTO" {
+            !self.vpn.active_mode_auto
+        } else if self.vpn.active_mode_auto {
+            true
+        } else {
+            match (self.vpn.active_server.as_ref(), self.vpn_selected_server()) {
+                (Some(act), Some(sel)) => act.ip != sel.ip,
+                _ => false,
+            }
+        }
     }
 
     pub fn show_now_playing(&self) -> bool {
@@ -995,7 +1201,18 @@ impl UiState {
             let w = (444.0 * scale).min(CANVAS_W - 16.0);
             let h = match self.expanded_panel {
                 ExpandedPanel::Focus => 186.0 * scale,
-                ExpandedPanel::Perf => 152.0 * scale,
+                ExpandedPanel::Perf => {
+                    (152.0 + self.stats.gpus.len().min(4) as f32 * 37.5) * scale
+                }
+                ExpandedPanel::Vpn => 214.0 * scale,
+                ExpandedPanel::Notifications => {
+                    if self.notif_history.is_empty() {
+                        164.0 * scale
+                    } else {
+                        let rows = self.notif_history.len().clamp(1, 4) as f32;
+                        (82.0 + rows * 48.0).max(152.0) * scale
+                    }
+                }
                 ExpandedPanel::Shelf => {
                     if self.config.pinned_files.is_empty() {
                         164.0 * scale
@@ -2056,6 +2273,13 @@ impl UiState {
                 WidgetAction::SelectExpandedPanel(panel) => {
                     self.audio_picker_open = false;
                     self.expanded_panel = panel;
+                    if panel == ExpandedPanel::Notifications {
+                        self.mark_notifications_read();
+                        self.notif_scroll_y = 0.0;
+                    } else if panel == ExpandedPanel::Vpn && !self.vpn_initialized {
+                        self.vpn_initialized = true;
+                        effects.push(UiEffect::VpnRefresh);
+                    }
                 }
                 WidgetAction::FocusToggleRun => {
                     self.focus_running = !self.focus_running;
@@ -2119,6 +2343,10 @@ impl UiState {
                     self.config.show_notifications = !self.config.show_notifications;
                     effects.push(UiEffect::SaveConfig);
                 }
+                WidgetAction::ToggleHideNativeNotifications => {
+                    self.config.hide_native_notifications = !self.config.hide_native_notifications;
+                    effects.push(UiEffect::SaveConfig);
+                }
                 WidgetAction::OpenNotif => {
                     if let Some(n) = self.active_notif.take() {
                         self.notif_until = None;
@@ -2131,6 +2359,85 @@ impl UiState {
                 WidgetAction::DismissNotif => {
                     self.active_notif = None;
                     self.notif_until = None;
+                }
+                WidgetAction::NotifOpenItem(idx) => {
+                    if let Some(item) = self.notif_history.get_mut(idx) {
+                        item.unread = false;
+                        effects.push(UiEffect::ActivateNotification {
+                            target_hwnd: item.banner.target_hwnd,
+                            app_match_hint: item.banner.app_match_hint.clone(),
+                        });
+                    }
+                }
+                WidgetAction::NotifRemoveItem(idx) => {
+                    if idx < self.notif_history.len() {
+                        self.notif_history.remove(idx);
+                        self.notif_scroll_y = self.notif_scroll_y.clamp(0.0, self.notif_max_scroll);
+                    }
+                }
+                WidgetAction::NotifClearAll => {
+                    self.notif_history.clear();
+                    self.notif_scroll_y = 0.0;
+                    self.notif_max_scroll = 0.0;
+                    self.active_notif = None;
+                    self.notif_until = None;
+                }
+                WidgetAction::VpnRefresh => {
+                    self.vpn_initialized = true;
+                    self.vpn.loading_servers = true;
+                    effects.push(UiEffect::VpnRefresh);
+                }
+                WidgetAction::VpnToggleConnect => {
+                    if matches!(self.vpn.status, VpnStatus::Connected | VpnStatus::Connecting) {
+                        effects.push(UiEffect::VpnDisconnect);
+                    } else if self.vpn_selected_country == "AUTO" {
+                        effects.push(UiEffect::VpnConnectAuto);
+                    } else if let Some(srv) = self.vpn_selected_server() {
+                        effects.push(UiEffect::VpnConnectServer(srv));
+                    } else {
+                        effects.push(UiEffect::VpnRefresh);
+                    }
+                }
+                WidgetAction::VpnSwitchNow => {
+                    if self.vpn_selected_country == "AUTO" {
+                        effects.push(UiEffect::VpnConnectAuto);
+                    } else if let Some(srv) = self.vpn_selected_server() {
+                        effects.push(UiEffect::VpnConnectServer(srv));
+                    }
+                }
+                WidgetAction::VpnSelectAuto => {
+                    self.vpn_selected_country = "AUTO".to_string();
+                    self.vpn_selected_server_idx = 0;
+                }
+                WidgetAction::VpnSelectCountry(code) => {
+                    self.vpn_selected_country = code;
+                    self.vpn_selected_server_idx = 0;
+                }
+                WidgetAction::VpnCountryPagePrev => {
+                    self.vpn_country_page = self.vpn_country_page.saturating_sub(1);
+                }
+                WidgetAction::VpnCountryPageNext => {
+                    let per_page = 5usize;
+                    let max_page = self.vpn.countries.len().saturating_sub(1) / per_page;
+                    if self.vpn_country_page < max_page {
+                        self.vpn_country_page += 1;
+                    }
+                }
+                WidgetAction::VpnPrevServer => {
+                    let cnt = self.vpn_servers_for_selected_country().len();
+                    if cnt > 0 {
+                        self.vpn_selected_server_idx = if self.vpn_selected_server_idx == 0 {
+                            cnt - 1
+                        } else {
+                            self.vpn_selected_server_idx - 1
+                        };
+                    }
+                }
+                WidgetAction::VpnNextServer => {
+                    let cnt = self.vpn_servers_for_selected_country().len();
+                    if cnt > 0 {
+                        self.vpn_selected_server_idx = (self.vpn_selected_server_idx + 1) % cnt;
+                    }
                 }
                 WidgetAction::ToggleFullscreenHide => {
                     self.config.fullscreen_auto_hide = !self.config.fullscreen_auto_hide;
@@ -2245,17 +2552,39 @@ impl UiState {
                 let step = if delta > 0 { 4 } else { -4 };
                 effects.push(UiEffect::AdjustVolume(step));
             } else if delta != 0 {
-                // Scroll wheel cycles expanded Island pages cleanly: Media <-> Focus <-> Shelf <-> Perf!
-                self.expanded_panel = match (self.expanded_panel, delta < 0) {
-                    (ExpandedPanel::Media, true) => ExpandedPanel::Focus,
-                    (ExpandedPanel::Focus, true) => ExpandedPanel::Shelf,
-                    (ExpandedPanel::Shelf, true) => ExpandedPanel::Perf,
-                    (ExpandedPanel::Perf, true) => ExpandedPanel::Media,
-                    (ExpandedPanel::Media, false) => ExpandedPanel::Perf,
-                    (ExpandedPanel::Perf, false) => ExpandedPanel::Shelf,
-                    (ExpandedPanel::Shelf, false) => ExpandedPanel::Focus,
-                    (ExpandedPanel::Focus, false) => ExpandedPanel::Media,
-                };
+                let over_notif_list = self.expanded_panel == ExpandedPanel::Notifications
+                    && self.notif_max_scroll > 0.5
+                    && self.notif_panel_rect.contains(self.mouse_x, self.mouse_y);
+                let can_scroll_notifs = over_notif_list
+                    && ((delta < 0 && self.notif_scroll_y < self.notif_max_scroll - 0.5)
+                        || (delta > 0 && self.notif_scroll_y > 0.5));
+                if can_scroll_notifs {
+                    self.notif_scroll_y = (self.notif_scroll_y - (delta as f32) * 0.35)
+                        .clamp(0.0, self.notif_max_scroll);
+                } else {
+                    // Scroll wheel cycles expanded Island pages cleanly: Media <-> Focus <-> Shelf <-> Perf <-> Notifications <-> VPN!
+                    self.expanded_panel = match (self.expanded_panel, delta < 0) {
+                        (ExpandedPanel::Media, true) => ExpandedPanel::Focus,
+                        (ExpandedPanel::Focus, true) => ExpandedPanel::Shelf,
+                        (ExpandedPanel::Shelf, true) => ExpandedPanel::Perf,
+                        (ExpandedPanel::Perf, true) => ExpandedPanel::Notifications,
+                        (ExpandedPanel::Notifications, true) => ExpandedPanel::Vpn,
+                        (ExpandedPanel::Vpn, true) => ExpandedPanel::Media,
+                        (ExpandedPanel::Media, false) => ExpandedPanel::Vpn,
+                        (ExpandedPanel::Vpn, false) => ExpandedPanel::Notifications,
+                        (ExpandedPanel::Notifications, false) => ExpandedPanel::Perf,
+                        (ExpandedPanel::Perf, false) => ExpandedPanel::Shelf,
+                        (ExpandedPanel::Shelf, false) => ExpandedPanel::Focus,
+                        (ExpandedPanel::Focus, false) => ExpandedPanel::Media,
+                    };
+                    if self.expanded_panel == ExpandedPanel::Notifications {
+                        self.mark_notifications_read();
+                        self.notif_scroll_y = 0.0;
+                    } else if self.expanded_panel == ExpandedPanel::Vpn && !self.vpn_initialized {
+                        self.vpn_initialized = true;
+                        effects.push(UiEffect::VpnRefresh);
+                    }
+                }
                 self.dirty = true;
             }
         } else {
@@ -2642,6 +2971,8 @@ impl UiState {
                 self.stats.has_battery.hash(&mut h);
                 self.stats.is_charging.hash(&mut h);
                 self.config.show_privacy_dots.hash(&mut h);
+                self.config.lock_position.hash(&mut h);
+                self.taskbar_presence.hash(&mut h);
                 self.stats.camera_active.hash(&mut h);
                 self.stats.mic_active.hash(&mut h);
                 self.stats.battery_percent.hash(&mut h);
@@ -3176,14 +3507,17 @@ impl UiState {
         let fscale = self.config.font_scale.clamp(0.85, 1.35) * s;
 
         let has_media = self.config.show_media_in_idle && self.media.has_session;
-        let has_bat = self.config.show_battery && self.stats.has_battery;
-        let has_priv =
-            self.config.show_privacy_dots && (self.stats.camera_active || self.stats.mic_active);
+        let show_clock = self.eff_show_clock();
+        let has_bat = self.eff_show_battery();
+        let show_sys = self.eff_show_sys_stats();
+        let show_cam = self.eff_show_camera_dot();
+        let show_mic = self.eff_show_mic_dot();
+        let has_priv = show_cam || show_mic;
         let has_focus = self.focus_running;
         let has_right = has_focus
-            || self.config.show_clock
+            || show_clock
             || has_bat
-            || self.config.show_sys_stats
+            || show_sys
             || self.config.show_fps_overlay
             || has_priv;
 
@@ -3216,7 +3550,7 @@ impl UiState {
             })
             .unwrap_or(0.0);
 
-        let clk_str = if self.config.show_clock {
+        let clk_str = if show_clock {
             Some(format_clock_now(self.config.clock_24h))
         } else {
             None
@@ -3252,7 +3586,7 @@ impl UiState {
         let bat_icon_adv = (25.0 * s).round();
         let bat_w = if has_bat { bat_icon_adv + bat_txt_w } else { 0.0 };
 
-        let sys_str = if self.config.show_sys_stats {
+        let sys_str = if show_sys {
             Some(format!("{}% \u{00B7} {}%", self.stats.cpu_percent, self.stats.ram_percent))
         } else {
             None
@@ -3283,7 +3617,7 @@ impl UiState {
             .unwrap_or(0.0);
 
         let priv_w = if has_priv {
-            let dots = (self.stats.camera_active as usize) + (self.stats.mic_active as usize);
+            let dots = (show_cam as usize) + (show_mic as usize);
             (dots as f32 * 8.0 * s + (dots.saturating_sub(1) as f32) * 4.0 * s).ceil()
         } else {
             0.0
@@ -3388,13 +3722,16 @@ impl UiState {
         let mid_x = cx + cw * 0.5;
 
         let has_media = self.config.show_media_in_idle && self.media.has_session;
-        let has_bat = self.config.show_battery && self.stats.has_battery;
-        let has_priv =
-            self.config.show_privacy_dots && (self.stats.camera_active || self.stats.mic_active);
+        let show_clock = self.eff_show_clock();
+        let has_bat = self.eff_show_battery();
+        let show_sys = self.eff_show_sys_stats();
+        let show_cam = self.eff_show_camera_dot();
+        let show_mic = self.eff_show_mic_dot();
+        let has_priv = show_cam || show_mic;
         let has_right = self.focus_running
-            || self.config.show_clock
+            || show_clock
             || has_bat
-            || self.config.show_sys_stats
+            || show_sys
             || self.config.show_fps_overlay
             || has_priv;
 
@@ -4035,12 +4372,12 @@ impl UiState {
             }
             if has_priv && m.priv_w > 0.0 {
                 let mut dx = rx + (4.0 * s).round();
-                if self.stats.camera_active {
+                if show_cam {
                     r.fill_circle(dx, locked_mid_y, 5.2 * s, Rgba::u8(34, 197, 94, 0.28 * idle_alpha));
                     r.fill_circle(dx, locked_mid_y, 3.1 * s, Rgba::u8(34, 197, 94, idle_alpha));
                     dx += (12.0 * s).round();
                 }
-                if self.stats.mic_active {
+                if show_mic {
                     r.fill_circle(dx, locked_mid_y, 5.2 * s, Rgba::u8(251, 146, 60, 0.28 * idle_alpha));
                     r.fill_circle(dx, locked_mid_y, 3.1 * s, Rgba::u8(251, 146, 60, idle_alpha));
                 }
@@ -4528,7 +4865,10 @@ impl UiState {
             1.0,
         );
 
-        // Top-right Liquid Glass utility buttons: Keep Expanded | Lock Position | Audio Output | Studio Gear
+        // Top-right Liquid Glass utility buttons:
+        // Media page: Keep Expanded | Lock Position | Audio Output | Studio Gear
+        // Other pages: Keep Expanded | Lock Position | Studio Gear (Audio Output button hidden)
+        let show_audio_btn = self.expanded_panel == ExpandedPanel::Media;
         let gear_rect = RectF {
             x: cx + cw - pad_r - 27.0,
             y: art_y - 2.0,
@@ -4542,7 +4882,11 @@ impl UiState {
             h: 27.0,
         };
         let lock_rect = RectF {
-            x: out_rect.x - 32.0,
+            x: if show_audio_btn {
+                out_rect.x - 32.0
+            } else {
+                gear_rect.x - 32.0
+            },
             y: art_y - 2.0,
             w: 27.0,
             h: 27.0,
@@ -4608,36 +4952,38 @@ impl UiState {
             action: WidgetAction::ToggleLockPosition,
         });
 
-        let out_hov = out_rect.contains(self.mouse_x, self.mouse_y);
-        let active_is_hp = self
-            .audio_devices
-            .iter()
-            .find(|d| d.is_default)
-            .map(|d| d.is_headphone)
-            .unwrap_or(false);
-        r.draw_glass_circle_btn(
-            out_rect.x + 13.5,
-            out_rect.y + 13.5,
-            13.5,
-            out_hov,
-            self.audio_picker_open,
-            false,
-            accent,
-        );
-        let out_icon_col = if self.audio_picker_open {
-            accent
-        } else {
-            Rgba::new(1.0, 1.0, 1.0, 0.94)
-        };
-        if active_is_hp {
-            draw_headphone_icon(r, out_rect.x + 13.5, out_rect.y + 13.5, out_icon_col);
-        } else {
-            draw_speaker_output_icon(r, out_rect.x + 13.5, out_rect.y + 13.5, out_icon_col);
+        if show_audio_btn {
+            let out_hov = out_rect.contains(self.mouse_x, self.mouse_y);
+            let active_is_hp = self
+                .audio_devices
+                .iter()
+                .find(|d| d.is_default)
+                .map(|d| d.is_headphone)
+                .unwrap_or(false);
+            r.draw_glass_circle_btn(
+                out_rect.x + 13.5,
+                out_rect.y + 13.5,
+                13.5,
+                out_hov,
+                self.audio_picker_open,
+                false,
+                accent,
+            );
+            let out_icon_col = if self.audio_picker_open {
+                accent
+            } else {
+                Rgba::new(1.0, 1.0, 1.0, 0.94)
+            };
+            if active_is_hp {
+                draw_headphone_icon(r, out_rect.x + 13.5, out_rect.y + 13.5, out_icon_col);
+            } else {
+                draw_speaker_output_icon(r, out_rect.x + 13.5, out_rect.y + 13.5, out_icon_col);
+            }
+            self.widgets.push(HitItem {
+                rect: out_rect,
+                action: WidgetAction::ToggleAudioPicker,
+            });
         }
-        self.widgets.push(HitItem {
-            rect: out_rect,
-            action: WidgetAction::ToggleAudioPicker,
-        });
 
         let gear_hov = gear_rect.contains(self.mouse_x, self.mouse_y);
         r.draw_glass_circle_btn(
@@ -4660,7 +5006,9 @@ impl UiState {
             action: WidgetAction::OpenStudio,
         });
 
-        // Vertical 4-dot page rail on the right edge (matches vertical scroll wheel direction!)
+        // Vertical 6-dot page rail on the right edge (matches vertical scroll wheel direction!)
+        let has_unread_notifs = self.notif_history.iter().any(|n| n.unread);
+        let vpn_connected_dot = self.vpn.status == VpnStatus::Connected;
         let draw_page_dots = |r: &mut NativeRenderer,
                               widgets: &mut Vec<HitItem>,
                               active_panel: ExpandedPanel| {
@@ -4670,24 +5018,35 @@ impl UiState {
                 ExpandedPanel::Focus,
                 ExpandedPanel::Shelf,
                 ExpandedPanel::Perf,
+                ExpandedPanel::Notifications,
+                ExpandedPanel::Vpn,
             ];
-            let spacing = 12.5;
+            let spacing = 10.5;
             let total_h = (panels.len() as f32 - 1.0) * spacing;
             let start_y = cy + (ch - total_h) * 0.5;
             for (i, panel) in panels.iter().enumerate() {
                 let dy = start_y + i as f32 * spacing;
                 let is_cur = *panel == active_panel;
                 if is_cur {
-                    r.fill_rounded_rect(dot_x - 1.9, dy - 5.5, 3.8, 11.0, 1.9, accent);
+                    let cur_col = if *panel == ExpandedPanel::Vpn && vpn_connected_dot {
+                        Rgba::u8(52, 211, 153, 1.0)
+                    } else {
+                        accent
+                    };
+                    r.fill_rounded_rect(dot_x - 1.9, dy - 4.8, 3.8, 9.6, 1.9, cur_col);
+                } else if *panel == ExpandedPanel::Vpn && vpn_connected_dot {
+                    r.fill_circle(dot_x, dy, 2.8, Rgba::u8(52, 211, 153, 0.96));
+                } else if *panel == ExpandedPanel::Notifications && has_unread_notifs {
+                    r.fill_circle(dot_x, dy, 2.8, accent.with_alpha(0.95));
                 } else {
-                    r.fill_circle(dot_x, dy, 2.2, Rgba::new(1.0, 1.0, 1.0, 0.34));
+                    r.fill_circle(dot_x, dy, 2.1, Rgba::new(1.0, 1.0, 1.0, 0.34));
                 }
                 widgets.push(HitItem {
                     rect: RectF {
                         x: dot_x - 6.5,
-                        y: dy - 6.0,
+                        y: dy - 5.0,
                         w: 13.0,
-                        h: 12.0,
+                        h: 10.0,
                     },
                     action: WidgetAction::SelectExpandedPanel(*panel),
                 });
@@ -5094,7 +5453,7 @@ impl UiState {
             let panel_x = cx + pad_x;
             let panel_y = cy + 48.0 * s;
             let panel_w = (cw - pad_x - pad_r).max(120.0);
-            let panel_h = (ch - 62.0 * s).max(96.0);
+            let panel_h = (ch - 62.0 * s).max(60.0 * s);
             r.draw_liquid_glass_panel(
                 panel_x,
                 panel_y,
@@ -5105,18 +5464,30 @@ impl UiState {
                 self.config.specular_intensity,
             );
 
-            let bar_x = panel_x + 14.0;
-            let bar_w = (panel_w - 28.0).max(80.0);
+            let inner_pad = 14.0 * s;
+            let bar_x = panel_x + inner_pad;
+            let bar_w = (panel_w - inner_pad * 2.0).max(80.0);
+            let lbl_w = 48.0 * s;
+            let detail_off = 52.0 * s;
+            let row_text_h = 16.0 * s;
+            let bar_off = 19.0 * s;
+            let bar_h = 5.5 * s;
+            let bar_r = bar_h * 0.5;
+            let row_gap = 13.0 * s;
+            let row_stride = bar_off + bar_h + row_gap;
+            let gpu_count = self.stats.gpus.len().min(4);
+            let total_rows = 2 + gpu_count;
+            let content_h = (total_rows.saturating_sub(1) as f32) * row_stride + bar_off + bar_h;
 
             // Row 1: CPU Load
             let cpu = self.stats.cpu_percent.min(100);
-            let cpu_y = panel_y + 12.0;
+            let cpu_y = panel_y + ((panel_h - content_h) * 0.5).max(8.0 * s);
             r.draw_text(
                 "CPU",
                 bar_x,
                 cpu_y,
-                48.0,
-                16.0,
+                lbl_w,
+                row_text_h,
                 family,
                 11.0 * fscale,
                 700,
@@ -5127,10 +5498,10 @@ impl UiState {
             let cpu_detail = format!("{cpu}%  \u{00B7}  {} {}", self.hardware.cpu_cores, tr.perf_cores);
             r.draw_text(
                 &cpu_detail,
-                bar_x + 52.0,
+                bar_x + detail_off,
                 cpu_y,
-                bar_w - 52.0,
-                16.0,
+                bar_w - detail_off,
+                row_text_h,
                 family,
                 11.5 * fscale,
                 700,
@@ -5142,15 +5513,15 @@ impl UiState {
                 TextAlign::Right,
                 crisp,
             );
-            r.fill_rounded_rect(bar_x, cpu_y + 19.0, bar_w, 5.5, 2.75, Rgba::new(1.0, 1.0, 1.0, 0.16));
-            let cpu_fill = (bar_w * (cpu as f32 / 100.0)).max(if cpu > 0 { 4.0 } else { 0.0 });
+            r.fill_rounded_rect(bar_x, cpu_y + bar_off, bar_w, bar_h, bar_r, Rgba::new(1.0, 1.0, 1.0, 0.16));
+            let cpu_fill = (bar_w * (cpu as f32 / 100.0)).max(if cpu > 0 { 4.0 * s } else { 0.0 });
             if cpu_fill > 0.5 {
                 r.fill_rounded_rect(
                     bar_x,
-                    cpu_y + 19.0,
+                    cpu_y + bar_off,
                     cpu_fill,
-                    5.5,
-                    2.75,
+                    bar_h,
+                    bar_r,
                     if cpu >= 85 {
                         Rgba::u8(248, 113, 113, 0.95)
                     } else {
@@ -5161,13 +5532,13 @@ impl UiState {
 
             // Row 2: System RAM
             let ram = self.stats.ram_percent.min(100);
-            let ram_y = panel_y + 48.0;
+            let ram_y = cpu_y + row_stride;
             r.draw_text(
                 "RAM",
                 bar_x,
                 ram_y,
-                48.0,
-                16.0,
+                lbl_w,
+                row_text_h,
                 family,
                 11.0 * fscale,
                 700,
@@ -5183,10 +5554,10 @@ impl UiState {
             let ram_detail = format!("{ram}%  \u{00B7}  {:.1} / {:.1} GB", self.stats.ram_used_gb, total_gb);
             r.draw_text(
                 &ram_detail,
-                bar_x + 52.0,
+                bar_x + detail_off,
                 ram_y,
-                bar_w - 52.0,
-                16.0,
+                bar_w - detail_off,
+                row_text_h,
                 family,
                 11.5 * fscale,
                 700,
@@ -5198,15 +5569,15 @@ impl UiState {
                 TextAlign::Right,
                 crisp,
             );
-            r.fill_rounded_rect(bar_x, ram_y + 19.0, bar_w, 5.5, 2.75, Rgba::new(1.0, 1.0, 1.0, 0.16));
-            let ram_fill = (bar_w * (ram as f32 / 100.0)).max(if ram > 0 { 4.0 } else { 0.0 });
+            r.fill_rounded_rect(bar_x, ram_y + bar_off, bar_w, bar_h, bar_r, Rgba::new(1.0, 1.0, 1.0, 0.16));
+            let ram_fill = (bar_w * (ram as f32 / 100.0)).max(if ram > 0 { 4.0 * s } else { 0.0 });
             if ram_fill > 0.5 {
                 r.fill_rounded_rect(
                     bar_x,
-                    ram_y + 19.0,
+                    ram_y + bar_off,
                     ram_fill,
-                    5.5,
-                    2.75,
+                    bar_h,
+                    bar_r,
                     if ram >= 88 {
                         Rgba::u8(248, 113, 113, 0.95)
                     } else {
@@ -5215,7 +5586,1084 @@ impl UiState {
                 );
             }
 
+            // Rows 3+: All detected hardware GPUs (iGPU + dGPU)
+            for (g_idx, gpu) in self.stats.gpus.iter().take(4).enumerate() {
+                let util = gpu.util_percent.min(100);
+                let gy = ram_y + (g_idx as f32 + 1.0) * row_stride;
+                let gpu_detail = if gpu.mem_total_gb > 0.05 {
+                    format!(
+                        "{util}%  \u{00B7}  {:.1} / {:.1} GB",
+                        gpu.mem_used_gb, gpu.mem_total_gb
+                    )
+                } else {
+                    format!("{util}%")
+                };
+                let detail_w = (r
+                    .measure_text_width(&gpu_detail, family, 11.5 * fscale, 700)
+                    .ceil()
+                    + 10.0 * s)
+                    .min(bar_w * 0.52);
+                let name_w = (bar_w - detail_w - 6.0 * s).max(60.0);
+                let gpu_lbl = if gpu_count > 1 {
+                    format!("GPU {g_idx}  \u{00B7}  {}", gpu.name)
+                } else {
+                    format!("GPU  \u{00B7}  {}", gpu.name)
+                };
+
+                r.push_rect_clip(bar_x, gy, name_w, row_text_h + 2.0);
+                r.draw_text(
+                    &gpu_lbl,
+                    bar_x,
+                    gy,
+                    name_w + 80.0,
+                    row_text_h,
+                    family,
+                    11.0 * fscale,
+                    700,
+                    Rgba::new(1.0, 1.0, 1.0, 0.72),
+                    TextAlign::Left,
+                    crisp,
+                );
+                r.pop_rect_clip();
+
+                r.draw_text(
+                    &gpu_detail,
+                    bar_x + bar_w - detail_w,
+                    gy,
+                    detail_w,
+                    row_text_h,
+                    family,
+                    11.5 * fscale,
+                    700,
+                    if util >= 85 {
+                        Rgba::u8(248, 113, 113, 0.98)
+                    } else {
+                        Rgba::new(1.0, 1.0, 1.0, 0.96)
+                    },
+                    TextAlign::Right,
+                    crisp,
+                );
+                r.fill_rounded_rect(
+                    bar_x,
+                    gy + bar_off,
+                    bar_w,
+                    bar_h,
+                    bar_r,
+                    Rgba::new(1.0, 1.0, 1.0, 0.16),
+                );
+                let gpu_fill =
+                    (bar_w * (util as f32 / 100.0)).max(if util > 0 { 4.0 * s } else { 0.0 });
+                if gpu_fill > 0.5 {
+                    r.fill_rounded_rect(
+                        bar_x,
+                        gy + bar_off,
+                        gpu_fill,
+                        bar_h,
+                        bar_r,
+                        if util >= 85 {
+                            Rgba::u8(248, 113, 113, 0.95)
+                        } else {
+                            accent
+                        },
+                    );
+                }
+            }
+
             draw_page_dots(r, &mut self.widgets, ExpandedPanel::Perf);
+            return;
+        }
+
+        if self.expanded_panel == ExpandedPanel::Notifications {
+            let hdr_txt = if self.notif_history.is_empty() {
+                tr.notif_panel_title.to_uppercase()
+            } else {
+                format!(
+                    "{}  \u{00B7}  {}",
+                    tr.notif_panel_title.to_uppercase(),
+                    self.notif_history.len()
+                )
+            };
+            let hdr_w = (r.measure_text_width(&hdr_txt, family, 10.0 * fscale, 700).ceil() + 20.0)
+                .clamp(78.0, 200.0);
+            r.draw_glass_pill_btn(art_x, art_y + 2.0, hdr_w, 20.0, 10.0, false, false, accent);
+            r.draw_text(
+                &hdr_txt,
+                art_x,
+                art_y + 2.0,
+                hdr_w,
+                20.0,
+                family,
+                10.0 * fscale,
+                700,
+                accent,
+                TextAlign::Center,
+                crisp,
+            );
+            if !self.notif_history.is_empty() {
+                let clr_w = (r.measure_text_width(tr.notif_panel_clear, family, 10.0 * fscale, 600).ceil() + 18.0)
+                    .clamp(50.0, 86.0);
+                let clr_rect = RectF {
+                    x: art_x + hdr_w + 8.0,
+                    y: art_y + 2.0,
+                    w: clr_w,
+                    h: 20.0,
+                };
+                let clr_hov = clr_rect.contains(self.mouse_x, self.mouse_y);
+                r.draw_glass_pill_btn(
+                    clr_rect.x,
+                    clr_rect.y,
+                    clr_rect.w,
+                    clr_rect.h,
+                    10.0,
+                    clr_hov,
+                    false,
+                    accent,
+                );
+                r.draw_text(
+                    tr.notif_panel_clear,
+                    clr_rect.x,
+                    clr_rect.y,
+                    clr_rect.w,
+                    clr_rect.h,
+                    family,
+                    10.0 * fscale,
+                    600,
+                    Rgba::new(1.0, 1.0, 1.0, 0.88),
+                    TextAlign::Center,
+                    crisp,
+                );
+                self.widgets.push(HitItem {
+                    rect: clr_rect,
+                    action: WidgetAction::NotifClearAll,
+                });
+            }
+
+            let panel_x = cx + pad_x;
+            let panel_y = cy + 48.0 * s;
+            let panel_w = (cw - pad_x - pad_r).max(120.0);
+            let panel_h = (ch - 62.0 * s).max(60.0 * s);
+            self.notif_panel_rect = RectF {
+                x: panel_x,
+                y: panel_y,
+                w: panel_w,
+                h: panel_h,
+            };
+            r.draw_liquid_glass_panel(
+                panel_x,
+                panel_y,
+                panel_w,
+                panel_h,
+                16.0 * s,
+                neutral_glass,
+                self.config.specular_intensity,
+            );
+
+            if self.notif_history.is_empty() {
+                self.notif_max_scroll = 0.0;
+                self.notif_scroll_y = 0.0;
+                r.draw_text(
+                    tr.notif_panel_empty,
+                    panel_x + 16.0 * s,
+                    panel_y + 8.0 * s,
+                    panel_w - 32.0 * s,
+                    panel_h - 16.0 * s,
+                    family,
+                    12.0 * fscale,
+                    base_w,
+                    Rgba::new(1.0, 1.0, 1.0, 0.66),
+                    TextAlign::Center,
+                    crisp,
+                );
+            } else {
+                let inner_pad_x = 10.0 * s;
+                let inner_pad_y = 10.0 * s;
+                let row_h = 42.0 * s;
+                let row_gap = 6.0 * s;
+                let total_list_h = self.notif_history.len() as f32 * row_h
+                    + self.notif_history.len().saturating_sub(1) as f32 * row_gap;
+                let view_h = (panel_h - inner_pad_y * 2.0).max(row_h);
+                self.notif_max_scroll = (total_list_h - view_h).max(0.0);
+                self.notif_scroll_y = self.notif_scroll_y.clamp(0.0, self.notif_max_scroll);
+
+                let start_y = if total_list_h < view_h {
+                    panel_y + (panel_h - total_list_h) * 0.5
+                } else {
+                    panel_y + inner_pad_y - self.notif_scroll_y
+                };
+
+                let clip_top = panel_y + 4.0 * s;
+                let clip_h = (panel_h - 8.0 * s).max(1.0);
+                r.push_rect_clip(panel_x + 2.0, clip_top, (panel_w - 4.0).max(1.0), clip_h);
+
+                let lang = Lang::from_code(&self.config.language);
+                let mut ry = start_y;
+                for (idx, item) in self.notif_history.iter().enumerate() {
+                    if ry + row_h < clip_top - 2.0 {
+                        ry += row_h + row_gap;
+                        continue;
+                    }
+                    if ry > clip_top + clip_h + 2.0 {
+                        break;
+                    }
+                    let row_rect = RectF {
+                        x: panel_x + inner_pad_x,
+                        y: ry,
+                        w: (panel_w - inner_pad_x * 2.0).max(60.0),
+                        h: row_h,
+                    };
+                    let rm_sz = 22.0 * s;
+                    let rm_rect = RectF {
+                        x: row_rect.x + row_rect.w - rm_sz - 6.0 * s,
+                        y: row_rect.y + (row_h - rm_sz) * 0.5,
+                        w: rm_sz,
+                        h: rm_sz,
+                    };
+                    let open_rect = RectF {
+                        x: row_rect.x,
+                        y: row_rect.y,
+                        w: (row_rect.w - rm_sz - 12.0 * s).max(40.0),
+                        h: row_h,
+                    };
+                    let open_hov = open_rect.contains(self.mouse_x, self.mouse_y);
+                    let brand_col = Rgba::from_hex(item.banner.accent_hex, 1.0);
+
+                    r.fill_rounded_rect(
+                        row_rect.x,
+                        row_rect.y,
+                        row_rect.w,
+                        row_rect.h,
+                        10.0 * s,
+                        Rgba::new(1.0, 1.0, 1.0, if open_hov { 0.12 } else { 0.05 }),
+                    );
+                    r.draw_rounded_rect(
+                        row_rect.x,
+                        row_rect.y,
+                        row_rect.w,
+                        row_rect.h,
+                        10.0 * s,
+                        1.0,
+                        if open_hov {
+                            brand_col.with_alpha(0.45)
+                        } else {
+                            Rgba::new(1.0, 1.0, 1.0, 0.09)
+                        },
+                    );
+
+                    // Brand badge square on left
+                    let icon_sz = 26.0 * s;
+                    let ix = row_rect.x + 8.0 * s;
+                    let iy = row_rect.y + (row_h - icon_sz) * 0.5;
+                    r.fill_rounded_rect(ix, iy, icon_sz, icon_sz, 8.0 * s, brand_col.with_alpha(0.92));
+                    r.draw_rounded_rect(
+                        ix,
+                        iy,
+                        icon_sz,
+                        icon_sz,
+                        8.0 * s,
+                        0.8,
+                        Rgba::new(1.0, 1.0, 1.0, 0.28),
+                    );
+                    let badge_txt_col = if item.banner.accent_hex == "#E2E8F0" {
+                        Rgba::u8(15, 23, 42, 0.96)
+                    } else {
+                        Rgba::new(1.0, 1.0, 1.0, 0.98)
+                    };
+                    r.draw_text(
+                        item.banner.badge_text,
+                        ix,
+                        iy,
+                        icon_sz,
+                        icon_sz,
+                        family,
+                        if item.banner.badge_text.len() > 1 {
+                            10.0 * fscale
+                        } else {
+                            12.5 * fscale
+                        },
+                        700,
+                        badge_txt_col,
+                        TextAlign::Center,
+                        crisp,
+                    );
+
+                    // Meta & message lines
+                    let tx = ix + icon_sz + 9.0 * s;
+                    let tw = (rm_rect.x - tx - 6.0 * s).max(40.0);
+                    let meta_txt = format!(
+                        "{}  \u{00B7}  {}",
+                        item.banner.app_name.to_uppercase(),
+                        item.time_label
+                    );
+                    let (line1, line2) = if item.banner.unread_count > 0 {
+                        let msg = match lang {
+                            Lang::Vi => format!("{} thông báo mới", item.banner.unread_count),
+                            Lang::Zh => format!("{} 条新通知", item.banner.unread_count),
+                            Lang::En => {
+                                if item.banner.unread_count == 1 {
+                                    "1 new notification".to_string()
+                                } else {
+                                    format!("{} new notifications", item.banner.unread_count)
+                                }
+                            }
+                        };
+                        (format!("{} — {}", item.banner.title, msg), meta_txt)
+                    } else if item.banner.body.is_empty() {
+                        (item.banner.title.clone(), meta_txt)
+                    } else {
+                        (item.banner.title.clone(), item.banner.body.clone())
+                    };
+
+                    // Top row: Title on left, App · Time on right (when body is present)
+                    if !item.banner.body.is_empty() && item.banner.unread_count == 0 {
+                        let time_w = (r
+                            .measure_text_width(&item.time_label, family, 9.5 * fscale, 600)
+                            .ceil()
+                            + 6.0)
+                            .min(tw * 0.35);
+                        r.draw_text(
+                            &line1,
+                            tx,
+                            row_rect.y + 4.5 * s,
+                            (tw - time_w - 4.0 * s).max(20.0),
+                            16.0 * s,
+                            family,
+                            11.2 * fscale,
+                            700,
+                            Rgba::new(1.0, 1.0, 1.0, 0.96),
+                            TextAlign::Left,
+                            crisp,
+                        );
+                        r.draw_text(
+                            &item.time_label,
+                            tx + tw - time_w,
+                            row_rect.y + 5.0 * s,
+                            time_w,
+                            15.0 * s,
+                            family,
+                            9.5 * fscale,
+                            600,
+                            brand_col.with_alpha(0.88),
+                            TextAlign::Right,
+                            crisp,
+                        );
+                    } else {
+                        r.draw_text(
+                            &line1,
+                            tx,
+                            row_rect.y + 4.5 * s,
+                            tw,
+                            16.0 * s,
+                            family,
+                            11.2 * fscale,
+                            700,
+                            Rgba::new(1.0, 1.0, 1.0, 0.96),
+                            TextAlign::Left,
+                            crisp,
+                        );
+                    }
+                    r.draw_text(
+                        &line2,
+                        tx,
+                        row_rect.y + 21.5 * s,
+                        tw,
+                        15.0 * s,
+                        family,
+                        10.2 * fscale,
+                        base_w,
+                        Rgba::new(1.0, 1.0, 1.0, 0.72),
+                        TextAlign::Left,
+                        crisp,
+                    );
+
+                    self.widgets.push(HitItem {
+                        rect: open_rect,
+                        action: WidgetAction::NotifOpenItem(idx),
+                    });
+
+                    // Per-item dismiss button
+                    let rm_hov = rm_rect.contains(self.mouse_x, self.mouse_y);
+                    r.draw_glass_circle_btn(
+                        rm_rect.x + rm_sz * 0.5,
+                        rm_rect.y + rm_sz * 0.5,
+                        rm_sz * 0.5,
+                        rm_hov,
+                        false,
+                        false,
+                        Rgba::u8(248, 113, 113, 1.0),
+                    );
+                    draw_close_icon(
+                        r,
+                        rm_rect.x + rm_sz * 0.5,
+                        rm_rect.y + rm_sz * 0.5,
+                        Rgba::new(1.0, 1.0, 1.0, 0.78),
+                    );
+                    self.widgets.push(HitItem {
+                        rect: rm_rect,
+                        action: WidgetAction::NotifRemoveItem(idx),
+                    });
+
+                    ry += row_h + row_gap;
+                }
+
+                r.pop_rect_clip();
+            }
+
+            draw_page_dots(r, &mut self.widgets, ExpandedPanel::Notifications);
+            return;
+        }
+
+        if self.expanded_panel == ExpandedPanel::Vpn {
+            let warp_orange = Rgba::u8(244, 129, 32, 1.0);
+            let emerald = Rgba::u8(52, 211, 153, 1.0);
+            let amber = Rgba::u8(251, 191, 36, 1.0);
+            let soft_red = Rgba::u8(248, 113, 113, 1.0);
+            let is_auto_sel = self.vpn_selected_country == "AUTO";
+
+            let hdr_txt = match self.vpn.status {
+                VpnStatus::Connected => format!("{}  \u{00B7}  ON", tr.vpn_title),
+                VpnStatus::Connecting => format!("{}  \u{00B7}  ...", tr.vpn_title),
+                _ => tr.vpn_title.to_string(),
+            };
+            let hdr_col = match self.vpn.status {
+                VpnStatus::Connected => {
+                    if self.vpn.active_mode_auto {
+                        warp_orange
+                    } else {
+                        emerald
+                    }
+                }
+                VpnStatus::Connecting | VpnStatus::Disconnecting => amber,
+                VpnStatus::Error => soft_red,
+                VpnStatus::Disconnected => accent,
+            };
+            let hdr_w = (r.measure_text_width(&hdr_txt, family, 10.0 * fscale, 700).ceil() + 20.0)
+                .clamp(58.0, 130.0);
+            r.draw_glass_pill_btn(
+                art_x,
+                art_y + 2.0,
+                hdr_w,
+                20.0,
+                10.0,
+                false,
+                self.vpn.status == VpnStatus::Connected,
+                hdr_col,
+            );
+            r.draw_text(
+                &hdr_txt,
+                art_x,
+                art_y + 2.0,
+                hdr_w,
+                20.0,
+                family,
+                10.0 * fscale,
+                700,
+                hdr_col,
+                TextAlign::Center,
+                crisp,
+            );
+
+            // Refresh servers / IP button
+            let ref_lbl = if self.vpn.loading_servers {
+                "..."
+            } else {
+                tr.vpn_refresh
+            };
+            let ref_w = (r.measure_text_width(ref_lbl, family, 10.0 * fscale, 600).ceil() + 18.0)
+                .clamp(52.0, 92.0);
+            let ref_rect = RectF {
+                x: art_x + hdr_w + 8.0,
+                y: art_y + 2.0,
+                w: ref_w,
+                h: 20.0,
+            };
+            let ref_hov = ref_rect.contains(self.mouse_x, self.mouse_y);
+            r.draw_glass_pill_btn(
+                ref_rect.x,
+                ref_rect.y,
+                ref_rect.w,
+                ref_rect.h,
+                10.0,
+                ref_hov,
+                false,
+                accent,
+            );
+            r.draw_text(
+                ref_lbl,
+                ref_rect.x,
+                ref_rect.y,
+                ref_rect.w,
+                ref_rect.h,
+                family,
+                10.0 * fscale,
+                600,
+                Rgba::new(1.0, 1.0, 1.0, 0.88),
+                TextAlign::Center,
+                crisp,
+            );
+            self.widgets.push(HitItem {
+                rect: ref_rect,
+                action: WidgetAction::VpnRefresh,
+            });
+
+            let panel_x = cx + pad_x;
+            let panel_y = cy + 48.0 * s;
+            let panel_w = (cw - pad_x - pad_r).max(120.0);
+            let panel_h = (ch - 62.0 * s).max(120.0 * s);
+            r.draw_liquid_glass_panel(
+                panel_x,
+                panel_y,
+                panel_w,
+                panel_h,
+                16.0 * s,
+                neutral_glass,
+                self.config.specular_intensity,
+            );
+
+            let ix = panel_x + 12.0 * s;
+            let iw = (panel_w - 24.0 * s).max(80.0);
+
+            // Row 1: Cloudflare WARP-inspired hero status + large toggle switch
+            let hero_y = panel_y + 10.0 * s;
+            let status_txt = match self.vpn.status {
+                VpnStatus::Connected => tr.vpn_connected,
+                VpnStatus::Connecting => tr.vpn_connecting,
+                VpnStatus::Disconnecting => tr.vpn_disconnecting,
+                VpnStatus::Error => tr.vpn_error,
+                VpnStatus::Disconnected => tr.vpn_disconnected,
+            };
+            let status_col = match self.vpn.status {
+                VpnStatus::Connected => {
+                    if self.vpn.active_mode_auto {
+                        warp_orange
+                    } else {
+                        emerald
+                    }
+                }
+                VpnStatus::Connecting | VpnStatus::Disconnecting => amber,
+                VpnStatus::Error => soft_red,
+                VpnStatus::Disconnected => Rgba::new(1.0, 1.0, 1.0, 0.96),
+            };
+            let sw_w = 56.0 * s;
+            let sw_h = 28.0 * s;
+            let sw_rect = RectF {
+                x: ix + iw - sw_w,
+                y: hero_y + 6.0 * s,
+                w: sw_w,
+                h: sw_h,
+            };
+            let text_w = (sw_rect.x - ix - 10.0 * s).max(80.0);
+            r.draw_text(
+                status_txt,
+                ix,
+                hero_y,
+                text_w,
+                19.0 * s,
+                family,
+                14.0 * fscale,
+                700,
+                status_col,
+                TextAlign::Left,
+                crisp,
+            );
+
+            let sub_txt = if !self.vpn.status_detail.is_empty() {
+                self.vpn.status_detail.clone()
+            } else if !self.vpn.public_ip.is_empty() {
+                let mut parts = format!("IP: {}", self.vpn.public_ip);
+                if !self.vpn.public_country.is_empty() {
+                    parts.push_str(&format!("  \u{00B7}  {}", self.vpn.public_country));
+                }
+                if self.vpn.status == VpnStatus::Connected && !self.vpn.active_protocol.is_empty() {
+                    parts.push_str(&format!("  \u{00B7}  {}", self.vpn.active_protocol));
+                }
+                parts
+            } else if self.vpn.loading_servers {
+                tr.vpn_loading_servers.to_string()
+            } else {
+                tr.vpn_no_servers.to_string()
+            };
+            r.draw_text(
+                &sub_txt,
+                ix,
+                hero_y + 21.0 * s,
+                text_w,
+                16.0 * s,
+                family,
+                10.4 * fscale,
+                base_w,
+                if self.vpn.status == VpnStatus::Error {
+                    soft_red.with_alpha(0.92)
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.72)
+                },
+                TextAlign::Left,
+                crisp,
+            );
+
+            // WARP-style big pill power toggle
+            let sw_hov = sw_rect.contains(self.mouse_x, self.mouse_y);
+            let sw_on = self.vpn.status == VpnStatus::Connected;
+            let sw_busy = matches!(
+                self.vpn.status,
+                VpnStatus::Connecting | VpnStatus::Disconnecting
+            );
+            let sw_track_col = if sw_on {
+                if self.vpn.active_mode_auto {
+                    warp_orange.with_alpha(if sw_hov { 0.96 } else { 0.88 })
+                } else {
+                    emerald.with_alpha(if sw_hov { 0.96 } else { 0.86 })
+                }
+            } else if sw_busy {
+                amber.with_alpha(0.76)
+            } else {
+                Rgba::new(1.0, 1.0, 1.0, if sw_hov { 0.22 } else { 0.14 })
+            };
+            r.fill_rounded_rect(sw_rect.x, sw_rect.y, sw_w, sw_h, sw_h * 0.5, sw_track_col);
+            r.draw_rounded_rect(
+                sw_rect.x,
+                sw_rect.y,
+                sw_w,
+                sw_h,
+                sw_h * 0.5,
+                1.0,
+                Rgba::new(1.0, 1.0, 1.0, if sw_on { 0.42 } else { 0.22 }),
+            );
+            let thumb_r = 10.5 * s;
+            let thumb_cx = if sw_on {
+                sw_rect.x + sw_w - thumb_r - 3.5 * s
+            } else if sw_busy {
+                sw_rect.x + sw_w * 0.5
+            } else {
+                sw_rect.x + thumb_r + 3.5 * s
+            };
+            r.fill_circle(
+                thumb_cx,
+                sw_rect.y + sw_h * 0.5,
+                thumb_r,
+                Rgba::new(1.0, 1.0, 1.0, 0.98),
+            );
+            self.widgets.push(HitItem {
+                rect: sw_rect,
+                action: WidgetAction::VpnToggleConnect,
+            });
+
+            // Hairline divider
+            let div_y = panel_y + 56.0 * s;
+            r.fill_rounded_rect(ix, div_y, iw, 1.0, 0.5, Rgba::new(1.0, 1.0, 1.0, 0.09));
+
+            // Row 2: Standalone Auto + Country Selector Pills (AUTO + 5 live countries per page + < > paging)
+            let row2_y = panel_y + 64.0 * s;
+            let pill_h = 26.0 * s;
+            let auto_w = 48.0 * s;
+            let auto_rect = RectF {
+                x: ix,
+                y: row2_y,
+                w: auto_w,
+                h: pill_h,
+            };
+            let auto_hov = auto_rect.contains(self.mouse_x, self.mouse_y);
+            r.draw_glass_pill_btn(
+                auto_rect.x,
+                auto_rect.y,
+                auto_rect.w,
+                auto_rect.h,
+                pill_h * 0.5,
+                auto_hov,
+                is_auto_sel,
+                warp_orange,
+            );
+            r.draw_text(
+                "AUTO",
+                auto_rect.x,
+                auto_rect.y,
+                auto_rect.w,
+                auto_rect.h,
+                family,
+                10.0 * fscale,
+                700,
+                if is_auto_sel {
+                    warp_orange
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.90)
+                },
+                TextAlign::Center,
+                crisp,
+            );
+            self.widgets.push(HitItem {
+                rect: auto_rect,
+                action: WidgetAction::VpnSelectAuto,
+            });
+
+            let per_page = 5usize;
+            let total_countries = self.vpn.countries.len();
+            let max_page = total_countries.saturating_sub(1) / per_page;
+            if self.vpn_country_page > max_page {
+                self.vpn_country_page = max_page;
+            }
+            let nav_w = if total_countries > per_page {
+                48.0 * s
+            } else {
+                0.0
+            };
+            let c_start_x = auto_rect.x + auto_w + 6.0 * s;
+            let c_avail_w = (iw - auto_w - 6.0 * s - nav_w).max(60.0);
+            let chip_gap = 5.0 * s;
+            let chip_w = ((c_avail_w - chip_gap * (per_page as f32 - 1.0)) / per_page as f32)
+                .clamp(32.0 * s, 54.0 * s);
+
+            let page_start = self.vpn_country_page * per_page;
+            let mut cx_chip = c_start_x;
+            for (code, _name, _cnt) in self.vpn.countries.iter().skip(page_start).take(per_page) {
+                let cr = RectF {
+                    x: cx_chip,
+                    y: row2_y,
+                    w: chip_w,
+                    h: pill_h,
+                };
+                let selected = self.vpn_selected_country == *code;
+                let hov = cr.contains(self.mouse_x, self.mouse_y);
+                r.draw_glass_pill_btn(
+                    cr.x,
+                    cr.y,
+                    cr.w,
+                    cr.h,
+                    pill_h * 0.5,
+                    hov,
+                    selected,
+                    accent,
+                );
+                r.draw_text(
+                    code,
+                    cr.x,
+                    cr.y,
+                    cr.w,
+                    cr.h,
+                    family,
+                    10.5 * fscale,
+                    700,
+                    if selected {
+                        accent
+                    } else {
+                        Rgba::new(1.0, 1.0, 1.0, 0.88)
+                    },
+                    TextAlign::Center,
+                    crisp,
+                );
+                self.widgets.push(HitItem {
+                    rect: cr,
+                    action: WidgetAction::VpnSelectCountry(code.clone()),
+                });
+                cx_chip += chip_w + chip_gap;
+            }
+
+            if total_countries > per_page {
+                let btn_sz = 21.0 * s;
+                let prev_c = RectF {
+                    x: ix + iw - btn_sz * 2.0 - 4.0 * s,
+                    y: row2_y + (pill_h - btn_sz) * 0.5,
+                    w: btn_sz,
+                    h: btn_sz,
+                };
+                let next_c = RectF {
+                    x: ix + iw - btn_sz,
+                    y: row2_y + (pill_h - btn_sz) * 0.5,
+                    w: btn_sz,
+                    h: btn_sz,
+                };
+                for (rect, lbl, enabled, act) in [
+                    (
+                        prev_c,
+                        "\u{2039}",
+                        self.vpn_country_page > 0,
+                        WidgetAction::VpnCountryPagePrev,
+                    ),
+                    (
+                        next_c,
+                        "\u{203A}",
+                        self.vpn_country_page < max_page,
+                        WidgetAction::VpnCountryPageNext,
+                    ),
+                ] {
+                    let hov = enabled && rect.contains(self.mouse_x, self.mouse_y);
+                    r.draw_glass_circle_btn(
+                        rect.x + btn_sz * 0.5,
+                        rect.y + btn_sz * 0.5,
+                        btn_sz * 0.5,
+                        hov,
+                        false,
+                        false,
+                        accent,
+                    );
+                    r.draw_text(
+                        lbl,
+                        rect.x,
+                        rect.y - 1.0,
+                        btn_sz,
+                        btn_sz,
+                        family,
+                        13.0 * fscale,
+                        700,
+                        Rgba::new(1.0, 1.0, 1.0, if enabled { 0.90 } else { 0.30 }),
+                        TextAlign::Center,
+                        crisp,
+                    );
+                    if enabled {
+                        self.widgets.push(HitItem { rect, action: act });
+                    }
+                }
+            }
+
+            // Row 3: Selected Country Server IP Picker Card
+            let row3_y = panel_y + 98.0 * s;
+            let row3_h = (panel_y + panel_h - row3_y - 10.0 * s).max(36.0 * s);
+            r.fill_rounded_rect(
+                ix,
+                row3_y,
+                iw,
+                row3_h,
+                10.0 * s,
+                Rgba::new(1.0, 1.0, 1.0, 0.055),
+            );
+            r.draw_rounded_rect(
+                ix,
+                row3_y,
+                iw,
+                row3_h,
+                10.0 * s,
+                1.0,
+                Rgba::new(1.0, 1.0, 1.0, 0.10),
+            );
+
+            let want_switch = self.vpn_target_differs_from_active();
+            let switch_w = if want_switch { 58.0 * s } else { 0.0 };
+
+            if is_auto_sel {
+                if let Some(ref act) = self.vpn.active_server {
+                    if self.vpn.status == VpnStatus::Connected && self.vpn.active_mode_auto {
+                        let line1 = format!("AUTO  \u{00B7}  {}  \u{00B7}  {}", act.country_code, act.ip);
+                        let line2 = format!(
+                            "{}  \u{00B7}  {}ms  \u{00B7}  {} Mbps",
+                            act.country_name, act.ping_ms, act.speed_mbps
+                        );
+                        let info_w = (iw - 20.0 * s - switch_w).max(60.0);
+                        r.draw_text(
+                            &line1,
+                            ix + 10.0 * s,
+                            row3_y + 4.0 * s,
+                            info_w,
+                            16.0 * s,
+                            family,
+                            11.5 * fscale,
+                            700,
+                            Rgba::new(1.0, 1.0, 1.0, 0.96),
+                            TextAlign::Left,
+                            crisp,
+                        );
+                        r.draw_text(
+                            &line2,
+                            ix + 10.0 * s,
+                            row3_y + 20.5 * s,
+                            info_w,
+                            15.0 * s,
+                            family,
+                            10.0 * fscale,
+                            base_w,
+                            Rgba::new(1.0, 1.0, 1.0, 0.72),
+                            TextAlign::Left,
+                            crisp,
+                        );
+                    } else {
+                        r.draw_text(
+                            tr.vpn_auto_desc,
+                            ix + 10.0 * s,
+                            row3_y,
+                            (iw - 20.0 * s - switch_w).max(60.0),
+                            row3_h,
+                            family,
+                            11.0 * fscale,
+                            600,
+                            Rgba::new(1.0, 1.0, 1.0, 0.84),
+                            TextAlign::Left,
+                            crisp,
+                        );
+                    }
+                } else {
+                    let info_txt = if self.vpn.loading_servers {
+                        tr.vpn_loading_servers
+                    } else {
+                        tr.vpn_auto_desc
+                    };
+                    r.draw_text(
+                        info_txt,
+                        ix + 10.0 * s,
+                        row3_y,
+                        (iw - 20.0 * s - switch_w).max(60.0),
+                        row3_h,
+                        family,
+                        11.0 * fscale,
+                        600,
+                        Rgba::new(1.0, 1.0, 1.0, 0.84),
+                        TextAlign::Left,
+                        crisp,
+                    );
+                }
+            } else {
+                let country_srvs = self.vpn_servers_for_selected_country();
+                if country_srvs.is_empty() {
+                    let msg = if self.vpn.loading_servers {
+                        tr.vpn_loading_servers
+                    } else {
+                        tr.vpn_no_servers
+                    };
+                    r.draw_text(
+                        msg,
+                        ix + 10.0 * s,
+                        row3_y,
+                        iw - 20.0 * s,
+                        row3_h,
+                        family,
+                        11.0 * fscale,
+                        base_w,
+                        Rgba::new(1.0, 1.0, 1.0, 0.66),
+                        TextAlign::Center,
+                        crisp,
+                    );
+                } else {
+                    let idx = self.vpn_selected_server_idx.min(country_srvs.len() - 1);
+                    let srv = country_srvs[idx];
+                    let btn_sz = 22.0 * s;
+                    let arrows_w = if country_srvs.len() > 1 {
+                        btn_sz * 2.0 + 12.0 * s
+                    } else {
+                        0.0
+                    };
+                    let info_w = (iw - 18.0 * s - arrows_w - switch_w).max(60.0);
+                    let line1 = format!("{}  \u{00B7}  {}", srv.country_code, srv.ip);
+                    let line2 = format!(
+                        "{}  \u{00B7}  {}ms  \u{00B7}  {} Mbps  ({}/{})",
+                        srv.country_name,
+                        srv.ping_ms,
+                        srv.speed_mbps,
+                        idx + 1,
+                        country_srvs.len()
+                    );
+                    r.draw_text(
+                        &line1,
+                        ix + 10.0 * s,
+                        row3_y + 4.0 * s,
+                        info_w,
+                        16.0 * s,
+                        family,
+                        11.5 * fscale,
+                        700,
+                        Rgba::new(1.0, 1.0, 1.0, 0.96),
+                        TextAlign::Left,
+                        crisp,
+                    );
+                    r.draw_text(
+                        &line2,
+                        ix + 10.0 * s,
+                        row3_y + 20.5 * s,
+                        info_w,
+                        15.0 * s,
+                        family,
+                        10.0 * fscale,
+                        base_w,
+                        Rgba::new(1.0, 1.0, 1.0, 0.70),
+                        TextAlign::Left,
+                        crisp,
+                    );
+
+                    if country_srvs.len() > 1 {
+                        let right_edge = ix + iw - 8.0 * s - switch_w;
+                        let next_r = RectF {
+                            x: right_edge - btn_sz,
+                            y: row3_y + (row3_h - btn_sz) * 0.5,
+                            w: btn_sz,
+                            h: btn_sz,
+                        };
+                        let prev_r = RectF {
+                            x: next_r.x - btn_sz - 4.0 * s,
+                            y: row3_y + (row3_h - btn_sz) * 0.5,
+                            w: btn_sz,
+                            h: btn_sz,
+                        };
+                        for (rect, lbl, act) in [
+                            (prev_r, "\u{2039}", WidgetAction::VpnPrevServer),
+                            (next_r, "\u{203A}", WidgetAction::VpnNextServer),
+                        ] {
+                            let hov = rect.contains(self.mouse_x, self.mouse_y);
+                            r.draw_glass_circle_btn(
+                                rect.x + btn_sz * 0.5,
+                                rect.y + btn_sz * 0.5,
+                                btn_sz * 0.5,
+                                hov,
+                                false,
+                                false,
+                                accent,
+                            );
+                            r.draw_text(
+                                lbl,
+                                rect.x,
+                                rect.y - 1.0,
+                                btn_sz,
+                                btn_sz,
+                                family,
+                                13.5 * fscale,
+                                700,
+                                Rgba::new(1.0, 1.0, 1.0, 0.92),
+                                TextAlign::Center,
+                                crisp,
+                            );
+                            self.widgets.push(HitItem { rect, action: act });
+                        }
+                    }
+                }
+            }
+
+            if want_switch {
+                let sw_btn = RectF {
+                    x: ix + iw - switch_w - 4.0 * s,
+                    y: row3_y + (row3_h - 22.0 * s) * 0.5,
+                    w: switch_w,
+                    h: 22.0 * s,
+                };
+                let sw_btn_hov = sw_btn.contains(self.mouse_x, self.mouse_y);
+                let sw_lbl = match Lang::from_code(&self.config.language) {
+                    Lang::Vi => "Đổi IP",
+                    Lang::Zh => "切换",
+                    Lang::En => "Switch",
+                };
+                r.draw_glass_pill_btn(
+                    sw_btn.x,
+                    sw_btn.y,
+                    sw_btn.w,
+                    sw_btn.h,
+                    11.0 * s,
+                    sw_btn_hov,
+                    true,
+                    accent,
+                );
+                r.draw_text(
+                    sw_lbl,
+                    sw_btn.x,
+                    sw_btn.y,
+                    sw_btn.w,
+                    sw_btn.h,
+                    family,
+                    10.0 * fscale,
+                    700,
+                    accent,
+                    TextAlign::Center,
+                    crisp,
+                );
+                self.widgets.push(HitItem {
+                    rect: sw_btn,
+                    action: WidgetAction::VpnSwitchNow,
+                });
+            }
+
+            draw_page_dots(r, &mut self.widgets, ExpandedPanel::Vpn);
             return;
         }
 
@@ -7741,6 +9189,25 @@ impl UiState {
                 );
 
                 if notif_on {
+                    let hide_native = self.config.hide_native_notifications;
+                    y = self.draw_toggle_row(
+                        r,
+                        inner_x,
+                        y,
+                        row_w,
+                        view_y,
+                        view_h,
+                        tr.hide_native_notif_title,
+                        tr.hide_native_notif_sub,
+                        hide_native,
+                        WidgetAction::ToggleHideNativeNotifications,
+                        accent,
+                        family,
+                        fscale,
+                        base_w,
+                        crisp,
+                    );
+
                     let secs = ((self.config.notif_duration_ms + 500) / 1000).clamp(2, 15);
                     let nd_sub = i18n::notif_duration_sub(lang, secs);
                     y = self.draw_slider_num_row(
@@ -9804,13 +11271,21 @@ pub fn compute_magnetic_snap(
         }
     }
 
+    let in_taskbar_band = best_v.map(|y| y.0) == Some(1) || (top + h * 0.5) >= tb_top;
+    if in_taskbar_band {
+        return MagneticSnapResult {
+            left: left_edge,
+            top: tb_pill_top,
+            preset: Some("taskbar-left"),
+        };
+    }
+
     let snapped_left = best_h.map(|(_, tx, _)| tx).unwrap_or(left);
     let snapped_top = best_v.map(|(_, ty, _)| ty).unwrap_or(top);
     let preset = match (best_h.map(|x| x.0), best_v.map(|y| y.0)) {
         (Some(1), Some(0)) => Some("top-center"),
         (Some(0), Some(0)) => Some("top-left"),
         (Some(2), Some(0)) => Some("top-right"),
-        (Some(0), Some(1)) => Some("taskbar-left"),
         _ => None,
     };
 
@@ -9998,7 +11473,7 @@ mod tests {
             Some(UiEffect::AdjustVolume(4))
         ));
 
-        // Expanded Island -> wheel down cycles Media -> Focus -> Shelf -> Perf -> Media
+        // Expanded Island -> wheel down cycles Media -> Focus -> Shelf -> Perf -> Notifications -> Vpn -> Media
         ui.expanded = true;
         assert_eq!(ui.expanded_panel, ExpandedPanel::Media);
         assert!(!ui.wants_live_sys_stats());
@@ -10010,11 +11485,124 @@ mod tests {
         assert_eq!(ui.expanded_panel, ExpandedPanel::Perf);
         assert!(ui.wants_live_sys_stats());
         assert!(ui.on_wheel(-120).is_empty());
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Notifications);
+        assert!(!ui.wants_live_sys_stats());
+        let vpn_eff = ui.on_wheel(-120);
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Vpn);
+        assert!(matches!(vpn_eff.first(), Some(UiEffect::VpnRefresh)));
+        assert!(ui.on_wheel(-120).is_empty());
         assert_eq!(ui.expanded_panel, ExpandedPanel::Media);
         assert!(!ui.wants_live_sys_stats());
         // Wheel up cycles backwards
         assert!(ui.on_wheel(120).is_empty());
-        assert_eq!(ui.expanded_panel, ExpandedPanel::Perf);
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Vpn);
+    }
+
+    #[test]
+    fn notification_history_records_dedups_and_handles_silent_seed() {
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(AppConfig::default(), hw);
+        let mk = |id: u64, title: &str, body: &str, silent: bool| NotifBanner {
+            id,
+            app_name: "Zalo".to_string(),
+            title: title.to_string(),
+            body: body.to_string(),
+            accent_hex: "#0068FF",
+            badge_text: "Z",
+            target_hwnd: 0,
+            app_match_hint: "Zalo".to_string(),
+            unread_count: 0,
+            silent,
+        };
+
+        // Silent seed populates history without popping a live banner
+        ui.on_notification(mk(1, "Old Msg", "Earlier", true));
+        assert!(ui.active_notif.is_none());
+        assert_eq!(ui.notif_history.len(), 1);
+        assert!(!ui.notif_history[0].unread);
+
+        // Live notification pops banner + inserts at index 0 as unread
+        ui.on_notification(mk(2, "Alice", "Hello!", false));
+        assert!(ui.active_notif.is_some());
+        assert_eq!(ui.notif_history.len(), 2);
+        assert_eq!(ui.notif_history[0].banner.title, "Alice");
+        assert!(ui.notif_history[0].unread);
+
+        // Duplicate within 2s is deduplicated in history
+        ui.on_notification(mk(3, "Alice", "Hello!", false));
+        assert_eq!(ui.notif_history.len(), 2);
+
+        // Switching to Notifications panel marks all as read
+        ui.expanded = true;
+        ui.expanded_panel = ExpandedPanel::Perf;
+        assert!(ui.on_wheel(-120).is_empty());
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Notifications);
+        assert!(ui.notif_history.iter().all(|n| !n.unread));
+    }
+
+    #[test]
+    fn taskbar_dedup_hides_only_taskbar_items_when_docked_and_locked() {
+        let cfg = AppConfig {
+            show_clock: true,
+            show_battery: true,
+            show_sys_stats: true,
+            show_privacy_dots: true,
+            lock_position: false,
+            ..Default::default()
+        };
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 16.0,
+            app_ram_mb: 12.0,
+        };
+        let mut ui = UiState::new(cfg, hw);
+        ui.stats.has_battery = true;
+        ui.stats.camera_active = true;
+        ui.stats.mic_active = true;
+
+        // Docked in taskbar, but NOT locked -> nothing suppressed yet
+        ui.set_taskbar_presence(TaskbarPresence {
+            docked_in_taskbar: true,
+            has_clock: true,
+            has_battery: true,
+            has_mic_privacy: true,
+            has_camera_privacy: false,
+            has_sys_stats: false,
+        });
+        assert!(!ui.taskbar_dedup_active());
+        assert!(ui.eff_show_clock());
+        assert!(ui.eff_show_battery());
+        assert!(ui.eff_show_sys_stats());
+        assert!(ui.eff_show_mic_dot());
+        assert!(ui.eff_show_camera_dot());
+
+        // Locked while inside taskbar -> hides ONLY clock, battery, mic (keeps camera & sys_stats!)
+        ui.config.lock_position = true;
+        assert!(ui.taskbar_dedup_active());
+        assert!(!ui.eff_show_clock());
+        assert!(!ui.eff_show_battery());
+        assert!(ui.eff_show_sys_stats());
+        assert!(!ui.eff_show_mic_dot());
+        assert!(ui.eff_show_camera_dot());
+
+        // Moved outside taskbar while still locked -> reverts everything back to normal!
+        ui.set_taskbar_presence(TaskbarPresence::default());
+        assert!(!ui.taskbar_dedup_active());
+        assert!(ui.eff_show_clock());
+        assert!(ui.eff_show_battery());
+        assert!(ui.eff_show_sys_stats());
+        assert!(ui.eff_show_mic_dot());
+        assert!(ui.eff_show_camera_dot());
     }
 
     #[test]
@@ -10185,6 +11773,15 @@ mod tests {
         let tb_l = compute_magnetic_snap(18.0, 1044.0, 200.0, 36.0, 1920.0, 1080.0, 1032.0, false, 24.0);
         assert_eq!(tb_l.preset, Some("taskbar-left"));
         assert!((tb_l.left - 12.0).abs() < 0.01);
+
+        // Dropping anywhere horizontally along the taskbar anchors fixed to taskbar-left!
+        let tb_mid = compute_magnetic_snap(900.0, 1042.0, 200.0, 36.0, 1920.0, 1080.0, 1032.0, false, 24.0);
+        assert_eq!(tb_mid.preset, Some("taskbar-left"));
+        assert!((tb_mid.left - 12.0).abs() < 0.01);
+
+        let tb_right = compute_magnetic_snap(1620.0, 1040.0, 200.0, 36.0, 1920.0, 1080.0, 1032.0, false, 24.0);
+        assert_eq!(tb_right.preset, Some("taskbar-left"));
+        assert!((tb_right.left - 12.0).abs() < 0.01);
 
         let free = compute_magnetic_snap(420.0, 360.0, 200.0, 36.0, 1920.0, 1080.0, 1032.0, false, 24.0);
         assert_eq!(free.preset, None);

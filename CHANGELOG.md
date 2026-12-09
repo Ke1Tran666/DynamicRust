@@ -2,6 +2,30 @@
 
 All notable changes to **Rustamic (Dynamic Rust)** are documented in this file.
 
+## [Fork Custom] - 2026-12-09
+
+*Derivative fork based on [AndrewQng/DynamicRust](https://github.com/AndrewQng/DynamicRust) `v1.7.2` under `GPL-3.0-only` (see [NOTICE](NOTICE)).*
+
+### Added
+- **Multi-GPU System Monitor (`src/system.rs`, `src/ui.rs`)**: Enumerates all physical hardware GPUs via DXGI (`IDXGIFactory1::EnumAdapters1`, filtering software adapters) and samples live Task Manager-equivalent GPU utilization (`%`) and Dedicated/Shared VRAM (`GB`) via `pdh.dll` (`\GPU Engine(*)\Utilization Percentage` & `\GPU Adapter Memory(*)\Dedicated/Shared Usage`), dynamically expanding the System Monitor card for all detected GPUs.
+- **Notifications History Panel & Native Windows Toast Suppression (`src/notifications.rs`, `src/win_app.rs`, `src/ui.rs`, `src/config.rs`)**:
+  - Suppresses duplicate Windows native toast popups via fast-path `UserNotificationListener::RemoveNotification` and a surgical `EVENT_OBJECT_SHOW` toast `CoreWindow` guard (including UIA fallback capture for unpacked `.exe` builds), controlled by the **Hide Windows Native Popups** (`hide_native_notifications`, default `true`) toggle in Studio.
+  - Added the **Notifications** expanded page (`ExpandedPanel::Notifications`) storing up to 25 recent notifications (with unread indicator dot, timestamps, scrolling, click-to-open source app, per-item dismiss, and Clear All).
+- **Taskbar-Left Auto-Dock & Live Taskbar Widget Deduplication (`src/win_app.rs`, `src/notifications.rs`, `src/ui.rs`)**:
+  - Dragging the Island into the Windows taskbar at any horizontal position anchors it cleanly to `taskbar-left`.
+  - When both docked in the taskbar **and** locked (`lock_position`), inspects the monitor's taskbar (Registry/Win32 + async UIA) and automatically hides duplicated idle widgets (Clock, Battery, Mic/Camera privacy dots, third-party CPU/RAM tray monitor); unlocking or dragging out of the taskbar restores all widgets immediately.
+- **Standalone Built-in VPN Panel (`src/vpn.rs`, `src/ui.rs`, `src/win_app.rs`)**:
+  - Added a Cloudflare-inspired **VPN** expanded page (`ExpandedPanel::Vpn`) running 100% standalone on Windows native SSTP/L2TP (`Add-VpnConnection` + `rasdial.exe`) with live VPNGate server feeds — no external Cloudflare/OpenVPN/WireGuard app required.
+  - Includes `AUTO` fastest-route mode (concurrent WinHTTP/Schannel SSTP TLS trust probing + automatic failover), Country & specific Server IP selection with ping/speed stats, and live public IP/country readout.
+
+### Changed
+- **Context-Aware Audio Output Button (`src/ui.rs`)**: Shows the headphone/speaker audio output button exclusively on `ExpandedPanel::Media` and hides it on other expanded pages (shifting Pin & Lock cleanly alongside Settings).
+
+### Fixed
+- **System Monitor Card Spacing (`src/ui.rs`)**: Removed the hard `.max(96.0)` inner panel clamp in `ExpandedPanel::Perf` and vertically centered scaled metric rows so outer bottom margin (`14.0 * s`) and inner top/bottom padding stay uniform across all scales (`0.85x–1.25x`).
+
+---
+
 ## [v1.7.2] - 2026-12-09
 
 ### Fixed

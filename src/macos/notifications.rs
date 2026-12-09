@@ -14,6 +14,7 @@ pub struct NotifBanner {
     pub target_hwnd: isize,
     pub app_match_hint: String,
     pub unread_count: u32,
+    pub silent: bool,
 }
 
 pub struct NotificationController {

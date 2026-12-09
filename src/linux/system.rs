@@ -9,6 +9,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct GpuStat {
+    pub name: String,
+    pub util_percent: u8,
+    pub mem_used_gb: f32,
+    pub mem_total_gb: f32,
+    pub is_dedicated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct SystemStats {
     pub has_battery: bool,
     pub battery_percent: u8,
@@ -17,6 +26,7 @@ pub struct SystemStats {
     pub ram_percent: u8,
     pub ram_used_gb: f32,
     pub ram_total_gb: f32,
+    pub gpus: Vec<GpuStat>,
     pub camera_active: bool,
     pub mic_active: bool,
 }
@@ -31,6 +41,7 @@ impl Default for SystemStats {
             ram_percent: 0,
             ram_used_gb: 0.0,
             ram_total_gb: 0.0,
+            gpus: Vec::new(),
             camera_active: false,
             mic_active: false,
         }
@@ -492,6 +503,7 @@ pub fn start_system_monitor(
                         ram_percent,
                         ram_used_gb,
                         ram_total_gb,
+                        gpus: Vec::new(),
                         camera_active,
                         mic_active,
                     };

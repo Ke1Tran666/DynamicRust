@@ -12,7 +12,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use crate::system::SystemController;
 use crate::tray::{TrayIcon, CMD_OPEN_STUDIO, CMD_QUIT, CMD_TOGGLE_VISIBLE};
-use crate::ui::{SystemHudKind, UiEffect, UiState, BOTTOM_PAD, CANVAS_H, CANVAS_W};
+use crate::ui::{SystemHudKind, TaskbarPresence, UiEffect, UiState, BOTTOM_PAD, CANVAS_H, CANVAS_W};
+use crate::vpn::{self, VpnCommand, VpnController};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT,
@@ -49,9 +50,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsWindow, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, MsgWaitForMultipleObjectsEx,
     PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
     SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos,
-    ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, EVENT_SYSTEM_FOREGROUND,
-    EVENT_SYSTEM_MENUPOPUPEND, GWLP_HWNDPARENT, GWL_EXSTYLE, GW_HWNDPREV, HWND_TOPMOST, IDC_ARROW,
-    MSG, MWMO_INPUTAVAILABLE, PBT_APMPOWERSTATUSCHANGE, PM_REMOVE, QS_ALLINPUT, SM_CXSCREEN,
+    ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, EVENT_OBJECT_SHOW,
+    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MENUPOPUPEND, GWLP_HWNDPARENT, GWL_EXSTYLE, GW_HWNDPREV,
+    HWND_TOPMOST, IDC_ARROW, MSG, MWMO_INPUTAVAILABLE, OBJID_WINDOW, PBT_APMPOWERSTATUSCHANGE,
+    PM_REMOVE, QS_ALLINPUT, SM_CXSCREEN,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING,
     SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_COMMAND,
@@ -75,6 +77,8 @@ const WM_APP_REVEAL: u32 = WM_APP + 9;
 const WM_APP_TRAY_MENU: u32 = WM_APP + 10;
 const WM_APP_FOREGROUND_CHECK: u32 = WM_APP + 11;
 const WM_APP_SPOTIFY_AUTH: u32 = WM_APP + 12;
+const WM_APP_TASKBAR_PRESENCE: u32 = WM_APP + 13;
+const WM_APP_VPN: u32 = WM_APP + 14;
 const WM_CONTEXTMENU: u32 = 0x007B;
 
 const SINGLE_INSTANCE_MUTEX_NAME: PCWSTR = w!("Local\\Rustamic_DynamicRust_SingleInstance_v1");
@@ -270,6 +274,107 @@ fn sync_taskbar_owner(ctx: &mut AppContext) {
     }
 }
 
+/// Returns the monitor's visible Taskbar HWND if the Dynamic Island's collapsed anchor band
+/// currently sits inside the taskbar rect (whether snapped to `taskbar-left` or freely dragged
+/// anywhere along the taskbar). Returns `None` whenever outside the taskbar.
+fn detect_taskbar_under_capsule(ctx: &AppContext) -> Option<HWND> {
+    let tb = find_taskbar_for_window(ctx.hwnd)?;
+    unsafe {
+        if !IsWindowVisible(tb).as_bool() {
+            return None;
+        }
+        if ctx.ui.config.dock_position == "taskbar-left" {
+            return Some(tb);
+        }
+        let mut tb_rc = RECT::default();
+        if GetWindowRect(tb, &mut tb_rc).is_err() {
+            return None;
+        }
+        let scale = (ctx.dpi / 96.0).max(1.0);
+        let cap = ctx.ui.capsule_rect;
+        let ui_scale = ctx.ui.config.scale.clamp(0.85, 1.25);
+        let half_pill_px = 18.0 * ui_scale * scale;
+        let anchor_cx = ctx.win_rect.left + ((cap.x + cap.w * 0.5) * scale).round() as i32;
+        let anchor_cy = if ctx.ui.expand_up {
+            ctx.win_rect.top + ((cap.y + cap.h) * scale - half_pill_px).round() as i32
+        } else {
+            ctx.win_rect.top + (cap.y * scale + half_pill_px).round() as i32
+        };
+        if anchor_cx >= tb_rc.left - 8
+            && anchor_cx <= tb_rc.right + 8
+            && anchor_cy >= tb_rc.top - 4
+            && anchor_cy <= tb_rc.bottom + 4
+        {
+            Some(tb)
+        } else {
+            None
+        }
+    }
+}
+
+/// Synchronizes taskbar widget deduplication:
+/// - Outside the taskbar or unlocked (`!lock_position`): resets cleanly so all Island widgets show normally.
+/// - Inside the taskbar AND locked (`lock_position == true`): inspects the taskbar (instant Registry/Win32
+///   baseline + async UIA scan) so anything already displayed on the taskbar is hidden on the Island.
+fn sync_taskbar_presence(ctx: &mut AppContext, force_scan: bool) {
+    let Some(tb_hwnd) = detect_taskbar_under_capsule(ctx) else {
+        ctx.taskbar_scan_gen = ctx.taskbar_scan_gen.wrapping_add(1);
+        ctx.last_taskbar_scan_at = Instant::now() - std::time::Duration::from_secs(10);
+        ctx.ui.set_taskbar_presence(TaskbarPresence::default());
+        return;
+    };
+
+    if !ctx.ui.config.lock_position {
+        ctx.taskbar_scan_gen = ctx.taskbar_scan_gen.wrapping_add(1);
+        ctx.last_taskbar_scan_at = Instant::now() - std::time::Duration::from_secs(10);
+        ctx.ui.set_taskbar_presence(TaskbarPresence {
+            docked_in_taskbar: true,
+            ..Default::default()
+        });
+        return;
+    }
+
+    if !force_scan
+        && ctx.ui.taskbar_presence.docked_in_taskbar
+        && ctx.last_taskbar_scan_at.elapsed() < std::time::Duration::from_secs(2)
+    {
+        return;
+    }
+
+    let has_bat = ctx.ui.stats.has_battery;
+    if !ctx.ui.taskbar_presence.docked_in_taskbar
+        || (!ctx.ui.taskbar_presence.has_clock && !ctx.ui.taskbar_presence.has_battery)
+    {
+        let quick = notifications::quick_taskbar_presence(tb_hwnd, has_bat);
+        ctx.ui.set_taskbar_presence(quick);
+    }
+
+    ctx.taskbar_scan_gen = ctx.taskbar_scan_gen.wrapping_add(1);
+    let gen = ctx.taskbar_scan_gen;
+    ctx.last_taskbar_scan_at = Instant::now();
+
+    let tb_raw = tb_hwnd.0 as isize;
+    let hwnd_raw = ctx.hwnd.0 as isize;
+    let slot = ctx.taskbar_presence_latest.clone();
+    let _ = std::thread::Builder::new()
+        .name("tb-inspect".to_string())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let presence = notifications::inspect_taskbar_presence_uia(tb_raw, has_bat);
+            if let Ok(mut g) = slot.lock() {
+                *g = Some((gen, presence));
+            }
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(hwnd_raw as *mut _),
+                    WM_APP_TASKBAR_PRESENCE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
+}
+
 #[inline]
 fn wide_eq_ascii(wide: &[u16], ascii: &str) -> bool {
     let b = ascii.as_bytes();
@@ -370,6 +475,7 @@ struct AppContext {
     lyrics_ctrl: LyricsController,
     notif_ctrl: NotificationController,
     sys_ctrl: SystemController,
+    vpn_ctrl: VpnController,
     volume_latest: Arc<Mutex<VolumeState>>,
     audio_devices_latest: Arc<Mutex<Vec<AudioDevice>>>,
     spectrum: AudioSpectrum,
@@ -395,6 +501,9 @@ struct AppContext {
     topmost_burst_left: u8,
     last_topmost_bump: Instant,
     taskbar_owner: HWND,
+    taskbar_presence_latest: Arc<Mutex<Option<(u64, TaskbarPresence)>>>,
+    taskbar_scan_gen: u64,
+    last_taskbar_scan_at: Instant,
     wm_taskbar_created: u32,
     fullscreen_timer_on: bool,
     clock_timer_on: bool,
@@ -747,6 +856,7 @@ fn finalize_drag_drop(ctx: &mut AppContext) {
     let mut c_top = cap_top.clamp(4.0, (mon_h_dip - cap.h - 4.0).max(4.0));
 
     let shift_held = unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) } < 0;
+    let mut forced_preset: Option<&'static str> = None;
     if ctx.ui.config.magnetic_snap && !shift_held {
         let snap = crate::ui::compute_magnetic_snap(
             c_left,
@@ -760,22 +870,38 @@ fn finalize_drag_drop(ctx: &mut AppContext) {
             24.0,
         );
         if let Some(preset) = snap.preset {
-            ctx.ui.config.dock_position = preset.to_string();
-            ctx.ui.config.monitor_anchor_x = Some((mon.left + mon.right) / 2);
-            ctx.ui.config.monitor_anchor_y = Some((mon.top + mon.bottom) / 2);
-            let _ = config::save_config(&ctx.ui.config);
-
-            let (_, _, expand_up, align, rect, actual_dpi) =
-                position_window(ctx.hwnd, &ctx.ui.config, new_dpi);
-            ctx.dpi = actual_dpi;
-            ctx.win_rect = rect;
-            ctx.ui.set_anchor(expand_up, align);
-            refresh_monitor_hz(ctx);
-            sync_timers(ctx);
-            return;
+            forced_preset = Some(preset);
+        } else {
+            c_left = snap.left.clamp(4.0, (mon_w_dip - cap.w - 4.0).max(4.0));
+            c_top = snap.top.clamp(0.0, (mon_h_dip - cap.h - 2.0).max(4.0));
         }
-        c_left = snap.left.clamp(4.0, (mon_w_dip - cap.w - 4.0).max(4.0));
-        c_top = snap.top.clamp(0.0, (mon_h_dip - cap.h - 2.0).max(4.0));
+    }
+
+    // Whenever dropped inside the taskbar band (at any X, even with snap disabled),
+    // dock fixed on the left side of the taskbar (`taskbar-left`).
+    let tb_h_dip = (mon_h_dip - work_bottom_dip).max(48.0);
+    let tb_top_dip = (mon_h_dip - tb_h_dip).max(0.0);
+    let drop_anchor_mid_dip = (c_top + cap.h) - 18.0 * ctx.ui.config.scale.clamp(0.85, 1.25);
+    if forced_preset.is_none() && drop_anchor_mid_dip >= tb_top_dip - 4.0 {
+        forced_preset = Some("taskbar-left");
+    }
+
+    if let Some(preset) = forced_preset {
+        ctx.ui.config.dock_position = preset.to_string();
+        ctx.ui.config.monitor_anchor_x = Some((mon.left + mon.right) / 2);
+        ctx.ui.config.monitor_anchor_y = Some((mon.top + mon.bottom) / 2);
+        let _ = config::save_config(&ctx.ui.config);
+
+        let (_, _, expand_up, align, rect, actual_dpi) =
+            position_window(ctx.hwnd, &ctx.ui.config, new_dpi);
+        ctx.dpi = actual_dpi;
+        ctx.win_rect = rect;
+        ctx.ui.set_anchor(expand_up, align);
+        sync_taskbar_owner(ctx);
+        sync_taskbar_presence(ctx, true);
+        refresh_monitor_hz(ctx);
+        sync_timers(ctx);
+        return;
     }
     let c_right = c_left + cap.w;
     let c_bottom = c_top + cap.h;
@@ -835,6 +961,8 @@ fn finalize_drag_drop(ctx: &mut AppContext) {
         right: new_win_x + new_phys_w,
         bottom: new_win_y + new_phys_h,
     };
+    sync_taskbar_owner(ctx);
+    sync_taskbar_presence(ctx, true);
     refresh_monitor_hz(ctx);
     sync_timers(ctx);
 }
@@ -1027,12 +1155,20 @@ fn check_fullscreen_state(ctx: &mut AppContext) {
 unsafe extern "system" fn win_event_proc(
     _hook: HWINEVENTHOOK,
     event: u32,
-    _hwnd: HWND,
-    _id_object: i32,
-    _id_child: i32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
     _event_thread: u32,
     _event_time: u32,
 ) {
+    if event == EVENT_OBJECT_SHOW {
+        if id_object == OBJID_WINDOW.0 && id_child == 0 && !hwnd.is_invalid() {
+            with_ctx(|ctx| {
+                notifications::try_intercept_native_toast_hwnd(hwnd, &ctx.notif_ctrl);
+            });
+        }
+        return;
+    }
     if event != EVENT_SYSTEM_FOREGROUND && event != EVENT_SYSTEM_MENUPOPUPEND {
         return;
     }
@@ -1102,7 +1238,13 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                     .notif_ctrl
                     .enabled_flag
                     .swap(ctx.ui.config.show_notifications, Ordering::Relaxed);
-                if prev_notif != ctx.ui.config.show_notifications {
+                let prev_hide_native = ctx
+                    .notif_ctrl
+                    .hide_native_flag
+                    .swap(ctx.ui.config.hide_native_notifications, Ordering::Relaxed);
+                if prev_notif != ctx.ui.config.show_notifications
+                    || prev_hide_native != ctx.ui.config.hide_native_notifications
+                {
                     let _ = ctx.notif_ctrl.wake_tx.send(NotifWake::ConfigChanged);
                 }
                 ctx.media_ctrl
@@ -1122,6 +1264,7 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                     }
                 }
                 sync_lyrics_request(ctx);
+                sync_taskbar_presence(ctx, false);
                 sync_timers(ctx);
             }
             UiEffect::RepositionWindow => {
@@ -1138,6 +1281,8 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 ctx.dpi = actual_dpi;
                 ctx.win_rect = rect;
                 ctx.ui.set_anchor(expand_up, align);
+                sync_taskbar_owner(ctx);
+                sync_taskbar_presence(ctx, true);
                 refresh_monitor_hz(ctx);
                 sync_timers(ctx);
             }
@@ -1258,6 +1403,9 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 ctx.notif_ctrl
                     .enabled_flag
                     .store(ctx.ui.config.show_notifications, Ordering::Relaxed);
+                ctx.notif_ctrl
+                    .hide_native_flag
+                    .store(ctx.ui.config.hide_native_notifications, Ordering::Relaxed);
                 let _ = ctx.notif_ctrl.wake_tx.send(NotifWake::ConfigChanged);
                 ctx.sys_ctrl.trigger_refresh();
                 ctx.perf.update_from_config(&ctx.ui.config);
@@ -1267,6 +1415,8 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 ctx.dpi = actual_dpi;
                 ctx.win_rect = rect;
                 ctx.ui.set_anchor(expand_up, align);
+                sync_taskbar_owner(ctx);
+                sync_taskbar_presence(ctx, true);
                 refresh_monitor_hz(ctx);
                 sync_timers(ctx);
             }
@@ -1349,6 +1499,18 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 ctx.ui.spotify_connected = false;
                 ctx.ui.spotify_liked_local = None;
                 ctx.ui.dirty = true;
+            }
+            UiEffect::VpnRefresh => {
+                ctx.vpn_ctrl.send(VpnCommand::Refresh);
+            }
+            UiEffect::VpnConnectAuto => {
+                ctx.vpn_ctrl.send(VpnCommand::ConnectAuto);
+            }
+            UiEffect::VpnConnectServer(srv) => {
+                ctx.vpn_ctrl.send(VpnCommand::ConnectServer(srv));
+            }
+            UiEffect::VpnDisconnect => {
+                ctx.vpn_ctrl.send(VpnCommand::Disconnect);
             }
         }
     }
@@ -1702,13 +1864,8 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_APP_NOTIFICATION => {
             with_ctx(|ctx| {
-                let banner = ctx
-                    .notif_ctrl
-                    .latest
-                    .lock()
-                    .ok()
-                    .and_then(|mut g| g.take());
-                if let Some(b) = banner {
+                let banners = ctx.notif_ctrl.drain_pending();
+                for b in banners {
                     ctx.ui.on_notification(b);
                 }
             });
@@ -1716,10 +1873,48 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_APP_STATS => {
             with_ctx(|ctx| {
-                if let Ok(s) = ctx.sys_ctrl.latest.lock() {
-                    ctx.ui.stats = s.clone();
+                let next_stats = ctx.sys_ctrl.latest.lock().ok().map(|s| s.clone());
+                if let Some(s) = next_stats {
+                    let prev_cam = ctx.ui.stats.camera_active;
+                    let prev_mic = ctx.ui.stats.mic_active;
+                    let prev_bat = ctx.ui.stats.has_battery;
+                    ctx.ui.stats = s;
                     ctx.ui.hardware.app_ram_mb = perf::read_app_ram_mb();
                     ctx.ui.dirty = true;
+                    if ctx.ui.taskbar_dedup_active()
+                        && (prev_cam != ctx.ui.stats.camera_active
+                            || prev_mic != ctx.ui.stats.mic_active
+                            || prev_bat != ctx.ui.stats.has_battery)
+                    {
+                        sync_taskbar_presence(ctx, true);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_APP_TASKBAR_PRESENCE => {
+            with_ctx(|ctx| {
+                let item = ctx
+                    .taskbar_presence_latest
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.take());
+                if let Some((gen, presence)) = item {
+                    if gen == ctx.taskbar_scan_gen
+                        && ctx.ui.config.lock_position
+                        && detect_taskbar_under_capsule(ctx).is_some()
+                    {
+                        ctx.ui.set_taskbar_presence(presence);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_APP_VPN => {
+            with_ctx(|ctx| {
+                let snap = ctx.vpn_ctrl.latest.lock().ok().map(|s| s.clone());
+                if let Some(s) = snap {
+                    ctx.ui.on_vpn_update(s);
                 }
             });
             LRESULT(0)
@@ -2197,6 +2392,17 @@ pub fn run() {
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
         )
     };
+    let toast_show_hook = unsafe {
+        SetWinEventHook(
+            EVENT_OBJECT_SHOW,
+            EVENT_OBJECT_SHOW,
+            None,
+            Some(win_event_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+    };
 
     // Start background native services (NON-BLOCKING startup â€” zero duplicate sync Core Audio calls!)
     let hwnd_raw = hwnd.0 as isize;
@@ -2207,6 +2413,7 @@ pub fn run() {
         hwnd_raw,
         WM_APP_NOTIFICATION,
         initial_cfg.show_notifications,
+        initial_cfg.hide_native_notifications,
     );
     let sys_ctrl = system::start_system_monitor(
         hwnd_raw,
@@ -2215,6 +2422,7 @@ pub fn run() {
         initial_cfg.show_battery,
         initial_cfg.show_privacy_dots,
     );
+    let vpn_ctrl = vpn::start_vpn_service(hwnd_raw, WM_APP_VPN);
     let volume_latest = Arc::new(Mutex::new(VolumeState::default()));
     let audio_devices_latest = Arc::new(Mutex::new(Vec::<AudioDevice>::new()));
     audio::start_volume_monitor(
@@ -2255,6 +2463,7 @@ pub fn run() {
             lyrics_ctrl,
             notif_ctrl,
             sys_ctrl,
+            vpn_ctrl,
             volume_latest,
             audio_devices_latest,
             spectrum,
@@ -2280,6 +2489,9 @@ pub fn run() {
             topmost_burst_left: 0,
             last_topmost_bump: Instant::now() - std::time::Duration::from_secs(1),
             taskbar_owner: HWND::default(),
+            taskbar_presence_latest: Arc::new(Mutex::new(None)),
+            taskbar_scan_gen: 0,
+            last_taskbar_scan_at: Instant::now() - std::time::Duration::from_secs(10),
             wm_taskbar_created,
             fullscreen_timer_on: false,
             clock_timer_on: false,
@@ -2295,6 +2507,7 @@ pub fn run() {
             hidden_by_fullscreen: false,
         };
         sync_timers(&mut ctx);
+        sync_taskbar_presence(&mut ctx, true);
         *cell.borrow_mut() = Some(ctx);
     });
 
@@ -2546,6 +2759,11 @@ pub fn run() {
     if !menu_hook.is_invalid() {
         unsafe {
             let _ = UnhookWinEvent(menu_hook);
+        }
+    }
+    if !toast_show_hook.is_invalid() {
+        unsafe {
+            let _ = UnhookWinEvent(toast_show_hook);
         }
     }
     APP_CTX.with(|cell| {
