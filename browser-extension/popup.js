@@ -3,6 +3,20 @@ const statusText = document.getElementById('statusText');
 const connectBar = document.getElementById('connectBar');
 const btn = document.getElementById('reconnectBtn');
 const btnLabel = document.getElementById('btnLabel');
+const adblockBadge = document.getElementById('adblockBadge');
+const adblockSub = document.getElementById('adblockSub');
+
+function updateAdblockUi(enabled, blockedCount) {
+  if (!adblockBadge || !adblockSub) return;
+  adblockBadge.classList.toggle('is-on', Boolean(enabled));
+  adblockBadge.textContent = enabled ? 'ON' : 'OFF';
+  const count = Number(blockedCount || 0);
+  adblockSub.textContent = enabled
+    ? count > 0
+      ? `Active · ${count} ads blocked`
+      : 'Active via Web Browsing Mode'
+    : 'Turn on Web Browsing Mode in Rustamic';
+}
 
 let busy = false;
 let confirmTimer = null;
@@ -40,6 +54,8 @@ async function checkConnection(isManual) {
   setVisualState('connecting');
 
   let connected = false;
+  let ytAdblock = false;
+  let ytAdsBlocked = 0;
   try {
     const [res] = await Promise.all([
       chrome.runtime.sendMessage({
@@ -48,12 +64,15 @@ async function checkConnection(isManual) {
       isManual ? new Promise((r) => setTimeout(r, 420)) : Promise.resolve(),
     ]);
     connected = Boolean(res?.connected);
+    ytAdblock = Boolean(res?.ytAdblock);
+    ytAdsBlocked = Number(res?.ytAdsBlocked || 0);
   } catch {
     connected = false;
   }
 
   btn.classList.remove('is-busy');
   setVisualState(connected ? 'connected' : 'offline');
+  updateAdblockUi(ytAdblock, ytAdsBlocked);
 
   if (isManual) {
     btn.classList.add(connected ? 'is-confirmed' : 'is-failed');

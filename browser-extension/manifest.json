@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Rustamic Media Bridge",
-  "version": "1.0.0",
-  "description": "Sync & control Shuffle, Repeat, and Like on YouTube, YouTube Music, SoundCloud, and Spotify Web (including Free) from Rustamic.",
+  "version": "1.1.0",
+  "description": "Sync & control Shuffle, Repeat, Like, and Web Browsing Mode YouTube AdBlock from Rustamic.",
   "permissions": [
     "tabs",
     "alarms",
@@ -35,6 +35,17 @@
     "128": "icons/icon-128.png"
   },
   "content_scripts": [
+    {
+      "matches": [
+        "*://www.youtube.com/*",
+        "*://music.youtube.com/*"
+      ],
+      "js": [
+        "yt-adblock-main.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
     {
       "matches": [
         "*://www.youtube.com/*",

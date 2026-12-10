@@ -683,6 +683,9 @@ impl MacApp {
                     self.ui.hardware = self.perf.profile(&self.ui.config);
                     self.media_ctrl
                         .set_web_browsing_mode(self.ui.config.web_browsing_mode);
+                    crate::browser_bridge::set_youtube_adblock(
+                        self.ui.config.youtube_adblock_active(),
+                    );
                     self.sys_ctrl
                         .active_flag
                         .store(self.ui.wants_live_sys_stats(), Ordering::Relaxed);
@@ -761,6 +764,10 @@ impl MacApp {
                 } => {
                     notifications::activate_notification_target(target_hwnd, &app_match_hint);
                 }
+                UiEffect::ClearNotifications => {
+                    self.notif_ctrl.clear_all();
+                }
+                UiEffect::RemoveSystemNotification(_) => {}
                 UiEffect::ActivateMediaSource => {
                     notifications::activate_media_target(
                         &self.ui.media.raw_app_id,
@@ -795,6 +802,9 @@ impl MacApp {
                     self.ui.hardware = self.perf.profile(&self.ui.config);
                     self.media_ctrl
                         .set_web_browsing_mode(self.ui.config.web_browsing_mode);
+                    crate::browser_bridge::set_youtube_adblock(
+                        self.ui.config.youtube_adblock_active(),
+                    );
                     self.sys_ctrl
                         .active_flag
                         .store(self.ui.wants_live_sys_stats(), Ordering::Relaxed);
@@ -1114,6 +1124,7 @@ pub fn run() {
         make_wake(ev_tx.clone(), || AppEvent::MediaUpdated),
         cfg.web_browsing_mode,
     );
+    crate::browser_bridge::set_youtube_adblock(cfg.youtube_adblock_active());
     let lyrics_ctrl = lyrics::start_lyrics_service(make_wake(ev_tx.clone(), || {
         AppEvent::LyricsUpdated
     }));

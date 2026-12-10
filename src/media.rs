@@ -626,6 +626,14 @@ fn is_browsing_feed_clip(
     if low.contains("#shorts") || low.contains("#short") || low.ends_with("youtube shorts") {
         return true;
     }
+    if matches!(
+        low.as_str(),
+        "advertisement" | "ad" | "sponsored" | "quảng cáo" | "được tài trợ" | "广告"
+    ) || low.starts_with("advertisement ·")
+        || low.starts_with("quảng cáo ·")
+    {
+        return true;
+    }
     if low.ends_with("| tiktok") || low.ends_with("- tiktok") || low == "tiktok" {
         return true;
     }

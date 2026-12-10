@@ -4,6 +4,34 @@ const ALARM_NAME = 'rustamic-media-keepalive';
 let pollPromise = null;
 let cachedIconBitmap = null;
 let lastDotState = null;
+let lastSyncedAdblock = null;
+
+async function syncYouTubeAdblock(enabled, broadcast = true) {
+  const next = Boolean(enabled);
+  const changed = lastSyncedAdblock !== next;
+  lastSyncedAdblock = next;
+  await chrome.storage.local.set({ ytAdblock: next });
+  if (!broadcast && !changed) return;
+  try {
+    const tabs = await chrome.tabs.query({
+      url: ['*://www.youtube.com/*', '*://music.youtube.com/*'],
+    });
+    for (const t of tabs) {
+      if (typeof t.id === 'number') {
+        chrome.tabs.sendMessage(t.id, { type: 'rustamic-config', ytAdblock: next }).catch(() => {});
+      }
+    }
+  } catch {
+    // Ignore tab query errors
+  }
+}
+
+async function incrementBlockedCount() {
+  const { ytAdsBlocked = 0 } = await chrome.storage.local.get({ ytAdsBlocked: 0 });
+  const next = Number(ytAdsBlocked || 0) + 1;
+  await chrome.storage.local.set({ ytAdsBlocked: next });
+  return next;
+}
 
 async function ensureAlarm() {
   const existing = await chrome.alarms.get(ALARM_NAME);
@@ -63,6 +91,16 @@ async function pingBridgeStatus() {
       signal: AbortSignal.timeout(2500),
     });
     const ok = res.ok;
+    if (ok) {
+      try {
+        const data = await res.json();
+        if (typeof data?.yt_adblock === 'boolean') {
+          await syncYouTubeAdblock(data.yt_adblock, false);
+        }
+      } catch {
+        // Ignore malformed body
+      }
+    }
     await setConnected(ok);
     return ok;
   } catch {
@@ -134,6 +172,9 @@ async function runPollLoop() {
       if (typeof data?.seq === 'number') {
         await chrome.storage.session.set({ lastSeq: data.seq });
       }
+      if (typeof data?.yt_adblock === 'boolean') {
+        await syncYouTubeAdblock(data.yt_adblock, false);
+      }
       if (typeof data?.cmd === 'string' && data.cmd) {
         await dispatchCommandToTab(data.cmd);
       }
@@ -189,13 +230,31 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg?.type === 'rustamic-reconnect') {
       const connected = await pingBridgeStatus();
       void ensurePollLoop();
-      sendResponse({ connected, checkedAt: Date.now() });
+      const { ytAdblock = false, ytAdsBlocked = 0 } = await chrome.storage.local.get({
+        ytAdblock: false,
+        ytAdsBlocked: 0,
+      });
+      sendResponse({ connected, ytAdblock, ytAdsBlocked, checkedAt: Date.now() });
       return;
     }
     if (msg?.type === 'rustamic-get-status') {
       const connected = await pingBridgeStatus();
       void ensurePollLoop();
-      sendResponse({ connected, checkedAt: Date.now() });
+      const { ytAdblock = false, ytAdsBlocked = 0 } = await chrome.storage.local.get({
+        ytAdblock: false,
+        ytAdsBlocked: 0,
+      });
+      sendResponse({ connected, ytAdblock, ytAdsBlocked, checkedAt: Date.now() });
+      return;
+    }
+    if (msg?.type === 'rustamic-ad-blocked') {
+      const ytAdsBlocked = await incrementBlockedCount();
+      sendResponse({ ok: true, ytAdsBlocked });
+      return;
+    }
+    if (msg?.type === 'rustamic-get-adblock') {
+      const { ytAdblock = false } = await chrome.storage.local.get({ ytAdblock: false });
+      sendResponse({ ok: true, ytAdblock });
       return;
     }
     sendResponse({ ok: false });

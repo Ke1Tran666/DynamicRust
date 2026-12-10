@@ -42,6 +42,7 @@ pub struct AppConfig {
     pub show_sys_stats: bool,
     pub show_media_in_idle: bool,
     pub web_browsing_mode: bool,    // auto-ignore short social/feed video sounds (TikTok, Reels, Threads, Shorts)
+    pub block_youtube_ads: bool,    // block & auto-skip YouTube ads via Rustamic Media Bridge when Web Browsing Mode is active
     pub show_lyrics: bool,          // show live synced lyrics in collapsed pill (hides EQ & right widgets)
     pub lyrics_show_icon: bool,     // show album art circle on left of lyric pill (false = pure centered lyrics)
     pub lyrics_idle_lines: u8,      // 1..=3 lines visible in collapsed lyric pill
@@ -91,6 +92,7 @@ pub struct AppConfig {
     pub show_notifications: bool,   // show Dynamic Island popups for IG/FB/Messenger/Windows toasts
     pub hide_native_notifications: bool, // suppress default Windows toast popups when captured by Island
     pub notif_duration_ms: u32,     // 2000..15000ms auto-dismiss delay for notifications
+    pub focus_duration_secs: u32,   // 1..86400 custom Focus Timer duration in seconds (default 25m)
     pub start_with_windows: bool,   // launch automatically on Windows login
     pub language: String,           // "en" | "vi" | "zh"
     pub spotify_client_id: String,  // optional Spotify Developer Client ID for OAuth PKCE Like sync
@@ -126,6 +128,7 @@ impl Default for AppConfig {
             show_sys_stats: false,
             show_media_in_idle: true,
             web_browsing_mode: false,
+            block_youtube_ads: true,
             show_lyrics: true,
             lyrics_show_icon: false,
             lyrics_idle_lines: 1,
@@ -174,6 +177,7 @@ impl Default for AppConfig {
             show_notifications: true,
             hide_native_notifications: true,
             notif_duration_ms: 5000,
+            focus_duration_secs: 25 * 60,
             start_with_windows: false,
             language: "en".to_string(),
             spotify_client_id: String::new(),
@@ -213,6 +217,13 @@ impl Default for AppConfig {
 pub fn config_file_path() -> &'static Path {
     static PATH: OnceLock<PathBuf> = OnceLock::new();
     PATH.get_or_init(build_config_file_path)
+}
+
+impl AppConfig {
+    /// Returns true when YouTube ad blocking should be active in the companion browser extension.
+    pub fn youtube_adblock_active(&self) -> bool {
+        self.web_browsing_mode && self.block_youtube_ads
+    }
 }
 
 fn build_config_file_path() -> PathBuf {

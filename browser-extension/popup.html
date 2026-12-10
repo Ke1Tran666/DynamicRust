@@ -156,7 +156,48 @@
       display: flex;
       flex-wrap: wrap;
       gap: 6px;
-      margin-bottom: 13px;
+      margin-bottom: 11px;
+    }
+    .adblock-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 10px;
+      border-radius: 12px;
+      margin-bottom: 12px;
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+    }
+    .adblock-meta {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }
+    .adblock-title {
+      font-size: 12px;
+      font-weight: 600;
+      color: rgba(248, 250, 252, 0.94);
+    }
+    .adblock-sub {
+      font-size: 10.5px;
+      color: rgba(255, 255, 255, 0.62);
+    }
+    .adblock-badge {
+      font-size: 10.5px;
+      font-weight: 700;
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      color: rgba(255, 255, 255, 0.72);
+      flex: none;
+    }
+    .adblock-badge.is-on {
+      background: rgba(34, 197, 94, 0.16);
+      border-color: rgba(34, 197, 94, 0.42);
+      color: #86efac;
     }
     .site-chip {
       font-size: 11px;
@@ -247,13 +288,21 @@
       <div class="connect-bar-fill"></div>
     </div>
 
-    <p class="hint">Syncs Shuffle, Repeat &amp; Like with Rustamic Dynamic Island in real time.</p>
+    <p class="hint">Syncs Shuffle, Repeat, Like &amp; YouTube AdBlock with Rustamic Dynamic Island.</p>
 
     <div class="sites">
       <span class="site-chip">YouTube</span>
       <span class="site-chip">YT Music</span>
       <span class="site-chip">SoundCloud</span>
       <span class="site-chip">Spotify Web</span>
+    </div>
+
+    <div class="adblock-row">
+      <div class="adblock-meta">
+        <span class="adblock-title">YouTube AdBlock</span>
+        <span id="adblockSub" class="adblock-sub">Synced with Web Browsing Mode</span>
+      </div>
+      <span id="adblockBadge" class="adblock-badge">OFF</span>
     </div>
 
     <button id="reconnectBtn" class="btn">

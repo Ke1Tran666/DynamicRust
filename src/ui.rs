@@ -26,6 +26,23 @@ impl RectF {
     pub fn contains(&self, px: f32, py: f32) -> bool {
         px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
     }
+
+    pub fn intersect(&self, other: RectF) -> Option<RectF> {
+        let x0 = self.x.max(other.x);
+        let y0 = self.y.max(other.y);
+        let x1 = (self.x + self.w).min(other.x + other.w);
+        let y1 = (self.y + self.h).min(other.y + other.h);
+        if x1 > x0 && y1 > y0 {
+            Some(RectF {
+                x: x0,
+                y: y0,
+                w: x1 - x0,
+                h: y1 - y0,
+            })
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -97,6 +114,7 @@ pub enum FieldId {
     NotifDuration,
     IslandScale,
     SpotifyClientId,
+    FocusDuration,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -152,6 +170,7 @@ pub enum WidgetAction {
     ToggleLyrics,
     ToggleLyricsIcon,
     ToggleWebBrowsingMode,
+    ToggleBlockYoutubeAds,
     SetLyricsIdleLines(u8),
     ToggleLyricsDynamicWidth,
     SetLyricsAlign(&'static str),
@@ -172,6 +191,7 @@ pub enum WidgetAction {
     FocusToggleRun,
     FocusReset,
     FocusSetMinutes(u32),
+    FocusAdjustSecs(i32),
     ShelfOpenFile(usize),
     ShelfDragFile(usize),
     ShelfRemoveFile(usize),
@@ -234,6 +254,9 @@ pub enum UiEffect {
         target_hwnd: isize,
         app_match_hint: String,
     },
+    ClearNotifications,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    RemoveSystemNotification(u32),
     ActivateMediaSource,
     OpenFilePath(String),
     StartFileDragOut(String),
@@ -246,6 +269,7 @@ pub enum UiEffect {
     SpotifyDisconnect,
     VpnRefresh,
     VpnConnectAuto,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     VpnConnectServer(VpnServer),
     VpnDisconnect,
 }
@@ -385,6 +409,7 @@ pub struct UiState {
     pub active_slider: Option<(SliderId, RectF, f32, f32)>,
     pub focused_field: Option<FieldId>,
     pub edit_buffer: String,
+    pub edit_replace_on_type: bool,
     pub scroll_y: f32,
     pub max_scroll: f32,
     pub spotify_connected: bool,
@@ -418,6 +443,7 @@ const ACCENT_PALETTE: [&str; 8] = [
 impl UiState {
     pub fn new(config: AppConfig, hardware: HardwareProfile) -> Self {
         let init_expanded = config.keep_expanded;
+        let init_focus_secs = config.focus_duration_secs.clamp(1, 86_400);
         let mut s = Self {
             config,
             hardware,
@@ -469,8 +495,8 @@ impl UiState {
             ctrl_passthrough: false,
             system_hud: None,
             expanded_panel: ExpandedPanel::Media,
-            focus_total_secs: 25 * 60,
-            focus_rem_secs: 25 * 60,
+            focus_total_secs: init_focus_secs,
+            focus_rem_secs: init_focus_secs,
             focus_running: false,
             focus_last_tick: Instant::now(),
             idle_measured_w: 170.0,
@@ -525,6 +551,7 @@ impl UiState {
             active_slider: None,
             focused_field: None,
             edit_buffer: String::new(),
+            edit_replace_on_type: false,
             scroll_y: 0.0,
             max_scroll: 0.0,
             spotify_connected: crate::spotify_auth::is_connected(),
@@ -1627,6 +1654,7 @@ impl UiState {
                     && !self.settings_open
                     && !self.config.keep_expanded
                     && self.active_slider.is_none()
+                    && self.focused_field.is_none()
                 {
                     self.expanded = false;
                     self.audio_picker_open = false;
@@ -1822,8 +1850,8 @@ impl UiState {
         self.hovered = false;
         self.hover_open_at = None;
 
-        // While Settings Studio is open, NEVER auto-collapse on cursor leave!
-        if self.settings_open || self.active_slider.is_some() {
+        // While Settings Studio is open or typing in an input field, NEVER auto-collapse on cursor leave!
+        if self.settings_open || self.active_slider.is_some() || self.focused_field.is_some() {
             return;
         }
 
@@ -2164,6 +2192,15 @@ impl UiState {
                     self.config.web_browsing_mode = !self.config.web_browsing_mode;
                     effects.push(UiEffect::SaveConfig);
                 }
+                WidgetAction::ToggleBlockYoutubeAds => {
+                    if !self.config.web_browsing_mode {
+                        self.config.web_browsing_mode = true;
+                        self.config.block_youtube_ads = true;
+                    } else {
+                        self.config.block_youtube_ads = !self.config.block_youtube_ads;
+                    }
+                    effects.push(UiEffect::SaveConfig);
+                }
                 WidgetAction::SetLyricsIdleLines(n) => {
                     self.config.lyrics_idle_lines = n.clamp(1, 3);
                     self.lyric_cur_w = 0.0;
@@ -2292,11 +2329,11 @@ impl UiState {
                     self.focus_last_tick = Instant::now();
                 }
                 WidgetAction::FocusSetMinutes(mins) => {
-                    let secs = mins.clamp(1, 120) * 60;
-                    self.focus_total_secs = secs;
-                    self.focus_rem_secs = secs;
-                    self.focus_running = false;
-                    self.focus_last_tick = Instant::now();
+                    let secs = mins.clamp(1, 1440) * 60;
+                    self.apply_focus_duration(secs, &mut effects);
+                }
+                WidgetAction::FocusAdjustSecs(delta) => {
+                    self.step_focus_duration(delta, &mut effects);
                 }
                 WidgetAction::ShelfOpenFile(idx) => {
                     if let Some(p) = self.config.pinned_files.get(idx).cloned() {
@@ -2372,8 +2409,25 @@ impl UiState {
                 }
                 WidgetAction::NotifRemoveItem(idx) => {
                     if idx < self.notif_history.len() {
-                        self.notif_history.remove(idx);
-                        self.notif_scroll_y = self.notif_scroll_y.clamp(0.0, self.notif_max_scroll);
+                        let removed = self.notif_history.remove(idx);
+                        if self
+                            .active_notif
+                            .as_ref()
+                            .is_some_and(|a| a.id == removed.banner.id)
+                        {
+                            self.active_notif = None;
+                            self.notif_until = None;
+                        }
+                        if self.notif_history.is_empty() {
+                            self.notif_scroll_y = 0.0;
+                            self.notif_max_scroll = 0.0;
+                        } else {
+                            self.notif_scroll_y =
+                                self.notif_scroll_y.clamp(0.0, self.notif_max_scroll);
+                        }
+                        if let Some(uid) = removed.banner.winrt_id {
+                            effects.push(UiEffect::RemoveSystemNotification(uid));
+                        }
                     }
                 }
                 WidgetAction::NotifClearAll => {
@@ -2382,6 +2436,7 @@ impl UiState {
                     self.notif_max_scroll = 0.0;
                     self.active_notif = None;
                     self.notif_until = None;
+                    effects.push(UiEffect::ClearNotifications);
                 }
                 WidgetAction::VpnRefresh => {
                     self.vpn_initialized = true;
@@ -2474,6 +2529,7 @@ impl UiState {
                 WidgetAction::FocusField(field) => {
                     self.focused_field = Some(field);
                     self.edit_buffer = self.read_field_text(field);
+                    self.edit_replace_on_type = field == FieldId::FocusDuration;
                     effects.push(UiEffect::SetFocusable(true));
                 }
                 WidgetAction::DragSlider { id, min, max } => {
@@ -2549,9 +2605,25 @@ impl UiState {
                             }
                     ) && w.rect.contains(self.mouse_x, self.mouse_y)
                 });
+            let over_focus_time = self.expanded_panel == ExpandedPanel::Focus
+                && self.widgets.iter().any(|w| {
+                    matches!(
+                        w.action,
+                        WidgetAction::FocusField(FieldId::FocusDuration)
+                            | WidgetAction::FocusAdjustSecs(_)
+                    ) && w.rect.contains(self.mouse_x, self.mouse_y)
+                });
             if over_volume {
                 let step = if delta > 0 { 4 } else { -4 };
                 effects.push(UiEffect::AdjustVolume(step));
+            } else if over_focus_time && delta != 0 {
+                let step = if delta > 0 { 60 } else { -60 };
+                self.step_focus_duration(step, &mut effects);
+                if self.focused_field == Some(FieldId::FocusDuration) {
+                    self.edit_buffer = format_focus_clock(self.focus_total_secs);
+                    self.edit_replace_on_type = true;
+                }
+                self.dirty = true;
             } else if delta != 0 {
                 let over_notif_list = self.expanded_panel == ExpandedPanel::Notifications
                     && self.notif_max_scroll > 0.5
@@ -2563,6 +2635,10 @@ impl UiState {
                     self.notif_scroll_y = (self.notif_scroll_y - (delta as f32) * 0.35)
                         .clamp(0.0, self.notif_max_scroll);
                 } else {
+                    if self.focused_field.is_some() {
+                        self.commit_focused_field(&mut effects);
+                        effects.push(UiEffect::SetFocusable(false));
+                    }
                     // Scroll wheel cycles expanded Island pages cleanly: Media <-> Focus <-> Shelf <-> Perf <-> Notifications <-> VPN!
                     self.expanded_panel = match (self.expanded_panel, delta < 0) {
                         (ExpandedPanel::Media, true) => ExpandedPanel::Focus,
@@ -2608,11 +2684,13 @@ impl UiState {
         }
         if ch == '\x1b' {
             self.focused_field = None;
+            self.edit_replace_on_type = false;
             effects.push(UiEffect::SetFocusable(false));
             self.dirty = true;
             return effects;
         }
         if ch == '\x08' {
+            self.edit_replace_on_type = false;
             self.edit_buffer.pop();
             self.dirty = true;
             return effects;
@@ -2624,18 +2702,31 @@ impl UiState {
         if ch.is_control() {
             return effects;
         }
+        let next_len = if self.edit_replace_on_type {
+            0
+        } else {
+            self.edit_buffer.len()
+        };
         let allowed = match field {
-            FieldId::SpotifyClientId => ch.is_ascii_alphanumeric() && self.edit_buffer.len() < 64,
+            FieldId::SpotifyClientId => ch.is_ascii_alphanumeric() && next_len < 64,
             FieldId::AnimSpeed | FieldId::LyricsTransSpeed => {
-                (ch.is_ascii_digit() || ch == '.') && self.edit_buffer.len() < 6
+                (ch.is_ascii_digit() || ch == '.') && next_len < 6
             }
             FieldId::LyricsOffset | FieldId::LyricsBtOffset => {
-                (ch.is_ascii_digit() || ch == '.' || ch == '-' || ch == '+')
-                    && self.edit_buffer.len() < 6
+                (ch.is_ascii_digit() || ch == '.' || ch == '-' || ch == '+') && next_len < 6
             }
-            _ => ch.is_ascii_digit() && self.edit_buffer.len() < 5,
+            FieldId::FocusDuration => {
+                (ch.is_ascii_digit()
+                    || matches!(ch, ':' | '.' | 'h' | 'H' | 'm' | 'M' | 's' | 'S' | ' '))
+                    && next_len < 12
+            }
+            _ => ch.is_ascii_digit() && next_len < 5,
         };
         if allowed {
+            if self.edit_replace_on_type {
+                self.edit_buffer.clear();
+                self.edit_replace_on_type = false;
+            }
             self.edit_buffer.push(ch);
             self.dirty = true;
         }
@@ -2647,6 +2738,10 @@ impl UiState {
         let Some(field) = self.focused_field else {
             return;
         };
+        if self.edit_replace_on_type {
+            self.edit_buffer.clear();
+            self.edit_replace_on_type = false;
+        }
         for ch in text.trim().chars() {
             let ok = match field {
                 FieldId::SpotifyClientId => {
@@ -2658,6 +2753,11 @@ impl UiState {
                 FieldId::LyricsOffset | FieldId::LyricsBtOffset => {
                     (ch.is_ascii_digit() || ch == '.' || ch == '-' || ch == '+')
                         && self.edit_buffer.len() < 6
+                }
+                FieldId::FocusDuration => {
+                    (ch.is_ascii_digit()
+                        || matches!(ch, ':' | '.' | 'h' | 'H' | 'm' | 'M' | 's' | 'S' | ' '))
+                        && self.edit_buffer.len() < 12
                 }
                 _ => ch.is_ascii_digit() && self.edit_buffer.len() < 5,
             };
@@ -2796,13 +2896,41 @@ impl UiState {
                 .to_string(),
             FieldId::IslandScale => format!("{}", (self.config.scale * 100.0).round() as u32),
             FieldId::SpotifyClientId => self.config.spotify_client_id.clone(),
+            FieldId::FocusDuration => format_focus_clock(self.focus_total_secs),
         }
+    }
+
+    fn apply_focus_duration(&mut self, secs: u32, effects: &mut Vec<UiEffect>) {
+        let clamped = secs.clamp(1, 86_400);
+        self.focus_total_secs = clamped;
+        self.focus_rem_secs = clamped;
+        self.focus_running = false;
+        self.focus_last_tick = Instant::now();
+        self.config.focus_duration_secs = clamped;
+        effects.push(UiEffect::SaveConfig);
+    }
+
+    fn step_focus_duration(&mut self, delta_secs: i32, effects: &mut Vec<UiEffect>) {
+        let cur = self.focus_total_secs;
+        let next = if delta_secs < 0 {
+            let step = if cur <= 60 {
+                10
+            } else {
+                delta_secs.unsigned_abs()
+            };
+            cur.saturating_sub(step).max(10)
+        } else {
+            let step = if cur < 60 { 10 } else { delta_secs as u32 };
+            cur.saturating_add(step).min(86_400)
+        };
+        self.apply_focus_duration(next, effects);
     }
 
     fn commit_focused_field(&mut self, effects: &mut Vec<UiEffect>) {
         let Some(field) = self.focused_field.take() else {
             return;
         };
+        self.edit_replace_on_type = false;
         let raw = self.edit_buffer.trim().to_string();
         let mut changed = true;
 
@@ -2911,6 +3039,17 @@ impl UiState {
             }
             FieldId::SpotifyClientId => {
                 self.config.spotify_client_id = raw;
+            }
+            FieldId::FocusDuration => {
+                if let Some(secs) = parse_focus_duration_secs(&raw) {
+                    self.focus_total_secs = secs;
+                    self.focus_rem_secs = secs;
+                    self.focus_running = false;
+                    self.focus_last_tick = Instant::now();
+                    self.config.focus_duration_secs = secs;
+                } else {
+                    changed = false;
+                }
             }
         }
         if changed {
@@ -3533,11 +3672,7 @@ impl UiState {
         };
 
         let focus_str = if has_focus {
-            Some(format!(
-                "{:02}:{:02}",
-                self.focus_rem_secs / 60,
-                self.focus_rem_secs % 60
-            ))
+            Some(format_focus_clock(self.focus_rem_secs))
         } else {
             None
         };
@@ -5059,7 +5194,7 @@ impl UiState {
         if self.expanded_panel == ExpandedPanel::Focus {
             let hdr_txt = tr.focus_title.to_uppercase();
             let hdr_w = (r.measure_text_width(&hdr_txt, family, 10.0 * fscale, 700).ceil() + 20.0)
-                .clamp(68.0, 180.0);
+                .clamp(68.0, (pin_rect.x - art_x - 8.0).clamp(68.0, 180.0));
             r.draw_glass_pill_btn(art_x, art_y + 2.0, hdr_w, 20.0, 10.0, false, false, accent);
             r.draw_text(
                 &hdr_txt,
@@ -5088,12 +5223,16 @@ impl UiState {
                 neutral_glass,
                 self.config.specular_intensity,
             );
-            // Preset duration pills: 25m / 5m / 15m
-            let presets: [(u32, &str); 3] = [(25, "25m"), (5, "5m"), (15, "15m")];
-            let pw = 52.0;
-            let ph = 24.0;
-            let mut px = panel_x + 14.0;
-            let py = panel_y + 12.0;
+
+            // Top row: quick presets on left + customizable [-][ MM:SS ][+] stepper/input on right
+            let presets: [(u32, &str); 3] = [(5, "5m"), (15, "15m"), (25, "25m")];
+            let pw = 44.0 * s;
+            let ph = 24.0 * s;
+            let mut px = panel_x + 14.0 * s;
+            let py = panel_y + 12.0 * s;
+            let editing_focus = self.focused_field == Some(FieldId::FocusDuration);
+            let is_preset = presets.iter().any(|(m, _)| self.focus_total_secs == *m * 60);
+
             for (mins, lbl) in presets {
                 let pr = RectF {
                     x: px,
@@ -5101,9 +5240,9 @@ impl UiState {
                     w: pw,
                     h: ph,
                 };
-                let active = self.focus_total_secs == mins * 60;
+                let active = !editing_focus && self.focus_total_secs == mins * 60;
                 let hov = pr.contains(self.mouse_x, self.mouse_y);
-                r.draw_glass_pill_btn(pr.x, pr.y, pr.w, pr.h, 12.0, hov, active, accent);
+                r.draw_glass_pill_btn(pr.x, pr.y, pr.w, pr.h, ph * 0.5, hov, active, accent);
                 r.draw_text(
                     lbl,
                     pr.x,
@@ -5111,7 +5250,7 @@ impl UiState {
                     pr.w,
                     pr.h,
                     family,
-                    11.5 * fscale,
+                    11.0 * fscale,
                     700,
                     if active {
                         accent
@@ -5125,25 +5264,206 @@ impl UiState {
                     rect: pr,
                     action: WidgetAction::FocusSetMinutes(mins),
                 });
-                px += pw + 8.0;
+                px += pw + 6.0 * s;
             }
 
-            // Large crisp countdown clock
-            let clock_txt = format!(
-                "{:02}:{:02}",
-                self.focus_rem_secs / 60,
-                self.focus_rem_secs % 60
+            // Custom duration controls on top-right: [-] [editable MM:SS / H:MM:SS] [+]
+            let step_w = 24.0 * s;
+            let edit_w = (78.0 * s).min((panel_x + panel_w - 14.0 * s - px - step_w * 2.0 - 16.0 * s).max(56.0 * s));
+            let plus_rect = RectF {
+                x: panel_x + panel_w - 14.0 * s - step_w,
+                y: py,
+                w: step_w,
+                h: ph,
+            };
+            let edit_rect = RectF {
+                x: plus_rect.x - 5.0 * s - edit_w,
+                y: py,
+                w: edit_w,
+                h: ph,
+            };
+            let minus_rect = RectF {
+                x: edit_rect.x - 5.0 * s - step_w,
+                y: py,
+                w: step_w,
+                h: ph,
+            };
+
+            let minus_hov = minus_rect.contains(self.mouse_x, self.mouse_y);
+            let mcx = minus_rect.x + minus_rect.w * 0.5;
+            let mcy = minus_rect.y + minus_rect.h * 0.5;
+            let step_arm = 4.2 * s;
+            let step_stroke = (1.65 * s).clamp(1.4, 2.0);
+            r.draw_glass_circle_btn(
+                mcx,
+                mcy,
+                ph * 0.5,
+                minus_hov,
+                false,
+                false,
+                accent,
             );
+            r.draw_line(
+                mcx - step_arm,
+                mcy,
+                mcx + step_arm,
+                mcy,
+                step_stroke,
+                Rgba::new(1.0, 1.0, 1.0, if minus_hov { 0.98 } else { 0.88 }),
+            );
+            self.widgets.push(HitItem {
+                rect: minus_rect,
+                action: WidgetAction::FocusAdjustSecs(-60),
+            });
+
+            let edit_hov = edit_rect.contains(self.mouse_x, self.mouse_y);
+            let custom_active = editing_focus || !is_preset;
+            r.fill_rounded_rect(
+                edit_rect.x,
+                edit_rect.y,
+                edit_rect.w,
+                edit_rect.h,
+                9.0 * s,
+                if editing_focus {
+                    accent.with_alpha(0.22)
+                } else if edit_hov {
+                    Rgba::new(1.0, 1.0, 1.0, 0.16)
+                } else if custom_active {
+                    accent.with_alpha(0.11)
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.08)
+                },
+            );
+            r.draw_rounded_rect(
+                edit_rect.x,
+                edit_rect.y,
+                edit_rect.w,
+                edit_rect.h,
+                9.0 * s,
+                1.0,
+                if editing_focus {
+                    accent.with_alpha(0.92)
+                } else if edit_hov || custom_active {
+                    accent.with_alpha(0.55)
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.20)
+                },
+            );
+            let edit_display = if editing_focus {
+                let blink = (SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis()
+                    / 500)
+                    .is_multiple_of(2);
+                if blink {
+                    format!("{}|", self.edit_buffer)
+                } else {
+                    self.edit_buffer.clone()
+                }
+            } else {
+                format_focus_clock(self.focus_total_secs)
+            };
+            r.draw_text(
+                &edit_display,
+                edit_rect.x + 4.0,
+                edit_rect.y,
+                (edit_rect.w - 8.0).max(20.0),
+                edit_rect.h,
+                family,
+                11.0 * fscale,
+                700,
+                if editing_focus || custom_active {
+                    accent
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.92)
+                },
+                TextAlign::Center,
+                crisp,
+            );
+            self.widgets.push(HitItem {
+                rect: edit_rect,
+                action: WidgetAction::FocusField(FieldId::FocusDuration),
+            });
+
+            let plus_hov = plus_rect.contains(self.mouse_x, self.mouse_y);
+            let pcx = plus_rect.x + plus_rect.w * 0.5;
+            let pcy = plus_rect.y + plus_rect.h * 0.5;
+            let plus_col = Rgba::new(1.0, 1.0, 1.0, if plus_hov { 0.98 } else { 0.88 });
+            r.draw_glass_circle_btn(
+                pcx,
+                pcy,
+                ph * 0.5,
+                plus_hov,
+                false,
+                false,
+                accent,
+            );
+            r.draw_line(pcx - step_arm, pcy, pcx + step_arm, pcy, step_stroke, plus_col);
+            r.draw_line(pcx, pcy - step_arm, pcx, pcy + step_arm, step_stroke, plus_col);
+            self.widgets.push(HitItem {
+                rect: plus_rect,
+                action: WidgetAction::FocusAdjustSecs(60),
+            });
+
+            // Start/Pause + Reset Liquid Glass action buttons on bottom-right
+            let btn_w = 84.0 * s;
+            let btn_h = 30.0 * s;
+            let run_rect = RectF {
+                x: panel_x + panel_w - btn_w * 2.0 - 22.0 * s,
+                y: panel_y + panel_h - btn_h - 14.0 * s,
+                w: btn_w,
+                h: btn_h,
+            };
+
+            // Large crisp countdown clock (click directly to type any custom duration!)
+            let clock_txt = if editing_focus {
+                if self.edit_buffer.trim().is_empty() {
+                    format_focus_clock(self.focus_rem_secs)
+                } else if let Some(preview_secs) = parse_focus_duration_secs(&self.edit_buffer) {
+                    format_focus_clock(preview_secs)
+                } else {
+                    format_focus_clock(self.focus_rem_secs)
+                }
+            } else {
+                format_focus_clock(self.focus_rem_secs)
+            };
+            let clock_rect = RectF {
+                x: panel_x + 12.0 * s,
+                y: panel_y + 44.0 * s,
+                w: (run_rect.x - (panel_x + 12.0 * s) - 8.0 * s).max(110.0 * s),
+                h: (panel_h - 54.0 * s).max(40.0 * s),
+            };
+            let clock_hov = clock_rect.contains(self.mouse_x, self.mouse_y);
+            if clock_hov || editing_focus {
+                r.fill_rounded_rect(
+                    clock_rect.x,
+                    clock_rect.y,
+                    clock_rect.w,
+                    clock_rect.h,
+                    10.0 * s,
+                    if editing_focus {
+                        accent.with_alpha(0.10)
+                    } else {
+                        Rgba::new(1.0, 1.0, 1.0, 0.05)
+                    },
+                );
+            }
+            let clock_font = if clock_txt.len() > 5 {
+                27.0 * fscale * s.min(1.08)
+            } else {
+                33.0 * fscale * s.min(1.08)
+            };
             r.draw_text(
                 &clock_txt,
-                panel_x + 14.0,
-                panel_y + 42.0,
-                170.0,
-                52.0,
+                clock_rect.x + 4.0 * s,
+                clock_rect.y,
+                (clock_rect.w - 8.0 * s).max(40.0),
+                clock_rect.h,
                 family,
-                34.0 * fscale,
+                clock_font,
                 700,
-                if self.focus_running {
+                if self.focus_running || editing_focus {
                     accent
                 } else {
                     Rgba::new(1.0, 1.0, 1.0, 0.98)
@@ -5151,23 +5471,18 @@ impl UiState {
                 TextAlign::Left,
                 crisp,
             );
+            self.widgets.push(HitItem {
+                rect: clock_rect,
+                action: WidgetAction::FocusField(FieldId::FocusDuration),
+            });
 
-            // Start/Pause + Reset Liquid Glass action buttons on right
-            let btn_w = 88.0;
-            let btn_h = 30.0;
-            let run_rect = RectF {
-                x: panel_x + panel_w - btn_w * 2.0 - 22.0,
-                y: panel_y + panel_h - btn_h - 14.0,
-                w: btn_w,
-                h: btn_h,
-            };
             let run_hov = run_rect.contains(self.mouse_x, self.mouse_y);
             r.draw_glass_pill_btn(
                 run_rect.x,
                 run_rect.y,
                 run_rect.w,
                 run_rect.h,
-                15.0,
+                btn_h * 0.5,
                 run_hov,
                 self.focus_running,
                 accent,
@@ -5195,8 +5510,8 @@ impl UiState {
             });
 
             let reset_rect = RectF {
-                x: panel_x + panel_w - btn_w - 14.0,
-                y: panel_y + panel_h - btn_h - 14.0,
+                x: panel_x + panel_w - btn_w - 14.0 * s,
+                y: panel_y + panel_h - btn_h - 14.0 * s,
                 w: btn_w,
                 h: btn_h,
             };
@@ -5206,7 +5521,7 @@ impl UiState {
                 reset_rect.y,
                 reset_rect.w,
                 reset_rect.h,
-                15.0,
+                btn_h * 0.5,
                 reset_hov,
                 false,
                 accent,
@@ -5675,7 +5990,8 @@ impl UiState {
         }
 
         if self.expanded_panel == ExpandedPanel::Notifications {
-            let hdr_txt = if self.notif_history.is_empty() {
+            let has_notifs = !self.notif_history.is_empty();
+            let hdr_txt = if !has_notifs {
                 tr.notif_panel_title.to_uppercase()
             } else {
                 format!(
@@ -5684,15 +6000,27 @@ impl UiState {
                     self.notif_history.len()
                 )
             };
+            let clr_w = if has_notifs {
+                (r.measure_text_width(tr.notif_panel_clear, family, 10.0 * fscale, 600).ceil()
+                    + 18.0)
+                    .clamp(54.0, 92.0)
+            } else {
+                0.0
+            };
+            let max_hdr_w = (pin_rect.x
+                - art_x
+                - 8.0
+                - if has_notifs { clr_w + 8.0 } else { 0.0 })
+            .clamp(78.0, 200.0);
             let hdr_w = (r.measure_text_width(&hdr_txt, family, 10.0 * fscale, 700).ceil() + 20.0)
-                .clamp(78.0, 200.0);
-            r.draw_glass_pill_btn(art_x, art_y + 2.0, hdr_w, 20.0, 10.0, false, false, accent);
+                .clamp(78.0, max_hdr_w);
+            r.draw_glass_pill_btn(art_x, art_y + 1.0, hdr_w, 22.0, 11.0, false, false, accent);
             r.draw_text(
                 &hdr_txt,
                 art_x,
-                art_y + 2.0,
+                art_y + 1.0,
                 hdr_w,
-                20.0,
+                22.0,
                 family,
                 10.0 * fscale,
                 700,
@@ -5700,44 +6028,50 @@ impl UiState {
                 TextAlign::Center,
                 crisp,
             );
-            if !self.notif_history.is_empty() {
-                let clr_w = (r.measure_text_width(tr.notif_panel_clear, family, 10.0 * fscale, 600).ceil() + 18.0)
-                    .clamp(50.0, 86.0);
-                let clr_rect = RectF {
+            let clr_rect = if has_notifs {
+                let rect = RectF {
                     x: art_x + hdr_w + 8.0,
-                    y: art_y + 2.0,
+                    y: art_y + 1.0,
                     w: clr_w,
-                    h: 20.0,
+                    h: 22.0,
                 };
-                let clr_hov = clr_rect.contains(self.mouse_x, self.mouse_y);
+                let clr_hov = rect.contains(self.mouse_x, self.mouse_y);
+                let clr_accent = if clr_hov {
+                    Rgba::u8(248, 113, 113, 1.0)
+                } else {
+                    accent
+                };
                 r.draw_glass_pill_btn(
-                    clr_rect.x,
-                    clr_rect.y,
-                    clr_rect.w,
-                    clr_rect.h,
-                    10.0,
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                    11.0,
                     clr_hov,
                     false,
-                    accent,
+                    clr_accent,
                 );
                 r.draw_text(
                     tr.notif_panel_clear,
-                    clr_rect.x,
-                    clr_rect.y,
-                    clr_rect.w,
-                    clr_rect.h,
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
                     family,
                     10.0 * fscale,
                     600,
-                    Rgba::new(1.0, 1.0, 1.0, 0.88),
+                    if clr_hov {
+                        Rgba::new(1.0, 1.0, 1.0, 0.98)
+                    } else {
+                        Rgba::new(1.0, 1.0, 1.0, 0.88)
+                    },
                     TextAlign::Center,
                     crisp,
                 );
-                self.widgets.push(HitItem {
-                    rect: clr_rect,
-                    action: WidgetAction::NotifClearAll,
-                });
-            }
+                Some(rect)
+            } else {
+                None
+            };
 
             let panel_x = cx + pad_x;
             let panel_y = cy + 48.0 * s;
@@ -5759,7 +6093,7 @@ impl UiState {
                 self.config.specular_intensity,
             );
 
-            if self.notif_history.is_empty() {
+            if !has_notifs {
                 self.notif_max_scroll = 0.0;
                 self.notif_scroll_y = 0.0;
                 r.draw_text(
@@ -5794,7 +6128,13 @@ impl UiState {
 
                 let clip_top = panel_y + 4.0 * s;
                 let clip_h = (panel_h - 8.0 * s).max(1.0);
-                r.push_rect_clip(panel_x + 2.0, clip_top, (panel_w - 4.0).max(1.0), clip_h);
+                let clip_rect = RectF {
+                    x: panel_x + 2.0,
+                    y: clip_top,
+                    w: (panel_w - 4.0).max(1.0),
+                    h: clip_h,
+                };
+                r.push_rect_clip(clip_rect.x, clip_rect.y, clip_rect.w, clip_rect.h);
 
                 let lang = Lang::from_code(&self.config.language);
                 let mut ry = start_y;
@@ -5825,7 +6165,11 @@ impl UiState {
                         w: (row_rect.w - rm_sz - 12.0 * s).max(40.0),
                         h: row_h,
                     };
-                    let open_hov = open_rect.contains(self.mouse_x, self.mouse_y);
+                    // Clip interactive hitboxes strictly to the visible scroll viewport so
+                    // scrolled rows NEVER bleed out over header buttons ("Clear all")!
+                    let open_hit = open_rect.intersect(clip_rect);
+                    let rm_hit = rm_rect.intersect(clip_rect);
+                    let open_hov = open_hit.is_some_and(|hr| hr.contains(self.mouse_x, self.mouse_y));
                     let brand_col = Rgba::from_hex(item.banner.accent_hex, 1.0);
 
                     r.fill_rounded_rect(
@@ -5976,13 +6320,15 @@ impl UiState {
                         crisp,
                     );
 
-                    self.widgets.push(HitItem {
-                        rect: open_rect,
-                        action: WidgetAction::NotifOpenItem(idx),
-                    });
+                    if let Some(hr) = open_hit {
+                        self.widgets.push(HitItem {
+                            rect: hr,
+                            action: WidgetAction::NotifOpenItem(idx),
+                        });
+                    }
 
                     // Per-item dismiss button
-                    let rm_hov = rm_rect.contains(self.mouse_x, self.mouse_y);
+                    let rm_hov = rm_hit.is_some_and(|hr| hr.contains(self.mouse_x, self.mouse_y));
                     r.draw_glass_circle_btn(
                         rm_rect.x + rm_sz * 0.5,
                         rm_rect.y + rm_sz * 0.5,
@@ -5998,15 +6344,42 @@ impl UiState {
                         rm_rect.y + rm_sz * 0.5,
                         Rgba::new(1.0, 1.0, 1.0, 0.78),
                     );
-                    self.widgets.push(HitItem {
-                        rect: rm_rect,
-                        action: WidgetAction::NotifRemoveItem(idx),
-                    });
+                    if let Some(hr) = rm_hit {
+                        self.widgets.push(HitItem {
+                            rect: hr,
+                            action: WidgetAction::NotifRemoveItem(idx),
+                        });
+                    }
 
                     ry += row_h + row_gap;
                 }
 
                 r.pop_rect_clip();
+
+                // Subtle scroll indicator thumb when list overflows
+                if self.notif_max_scroll > 0.5 {
+                    let track_y = panel_y + 10.0 * s;
+                    let track_h = (panel_h - 20.0 * s).max(16.0);
+                    let thumb_h = (track_h * (view_h / total_list_h)).clamp(18.0, track_h);
+                    let scroll_frac = (self.notif_scroll_y / self.notif_max_scroll).clamp(0.0, 1.0);
+                    let thumb_y = track_y + (track_h - thumb_h) * scroll_frac;
+                    r.fill_rounded_rect(
+                        panel_x + panel_w - 5.0 * s,
+                        thumb_y,
+                        2.5 * s,
+                        thumb_h,
+                        1.25 * s,
+                        Rgba::new(1.0, 1.0, 1.0, 0.28),
+                    );
+                }
+            }
+
+            // Register Clear All hitbox AFTER scrolled rows so nothing in the list can ever shadow it
+            if let Some(rect) = clr_rect {
+                self.widgets.push(HitItem {
+                    rect,
+                    action: WidgetAction::NotifClearAll,
+                });
             }
 
             draw_page_dots(r, &mut self.widgets, ExpandedPanel::Notifications);
@@ -8850,8 +9223,9 @@ impl UiState {
                     crisp,
                 );
 
-                // Web Browsing Mode: auto-ignore short social/feed videos (TikTok, Facebook, Threads, Shorts)
+                // Web Browsing Mode: auto-ignore short social/feed videos + block YouTube ads via Bridge extension
                 let web_browse = self.config.web_browsing_mode;
+                let yt_ads_active = self.config.youtube_adblock_active();
                 y = self.draw_pills_row(
                     r,
                     inner_x,
@@ -8861,15 +9235,22 @@ impl UiState {
                     view_h,
                     tr.web_browse_title,
                     tr.web_browse_sub,
-                    &[(
-                        if web_browse {
-                            tr.web_browse_on
-                        } else {
-                            tr.web_browse_off
-                        },
-                        web_browse,
-                        WidgetAction::ToggleWebBrowsingMode,
-                    )],
+                    &[
+                        (
+                            tr.web_browse_yt_ads,
+                            yt_ads_active,
+                            WidgetAction::ToggleBlockYoutubeAds,
+                        ),
+                        (
+                            if web_browse {
+                                tr.web_browse_on
+                            } else {
+                                tr.web_browse_off
+                            },
+                            web_browse,
+                            WidgetAction::ToggleWebBrowsingMode,
+                        ),
+                    ],
                     accent,
                     family,
                     fscale,
@@ -11221,6 +11602,114 @@ fn wrap_lyric_to_block(
     wrap_lyric_to_block_with_layout(r, text, max_w, family, size, weight, size, weight, align)
 }
 
+fn format_focus_clock(total_secs: u32) -> String {
+    if total_secs >= 3600 {
+        let h = total_secs / 3600;
+        let m = (total_secs % 3600) / 60;
+        let s = total_secs % 60;
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{:02}:{:02}", total_secs / 60, total_secs % 60)
+    }
+}
+
+/// Parses flexible custom Focus Timer inputs into `1..=86_400` seconds:
+/// - Plain minutes: `"10"`, `"45"`, `"90"`, `"1.5"` -> `600`, `2700`, `5400`, `90`
+/// - Clock syntax: `"MM:SS"` (`"1:30"`, `"0:45"`) or `"HH:MM:SS"` (`"1:30:00"`)
+/// - Unit suffixes: `"30s"`, `"45m"`, `"2h"`, `"1h30m"`, `"2m 30s"`, `"1h30"`
+fn parse_focus_duration_secs(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // 1. Colon-separated MM:SS or HH:MM:SS
+    if trimmed.contains(':') {
+        let parts: Vec<&str> = trimmed.split(':').map(str::trim).collect();
+        let total_u64 = match parts.as_slice() {
+            [m_str, s_str] => {
+                let m = m_str.parse::<u64>().ok()?;
+                let s = s_str.parse::<u64>().ok()?;
+                m.checked_mul(60)?.checked_add(s)?
+            }
+            [h_str, m_str, s_str] => {
+                let h = h_str.parse::<u64>().ok()?;
+                let m = m_str.parse::<u64>().ok()?;
+                let s = s_str.parse::<u64>().ok()?;
+                h.checked_mul(3600)?
+                    .checked_add(m.checked_mul(60)?)?
+                    .checked_add(s)?
+            }
+            _ => return None,
+        };
+        if total_u64 == 0 {
+            return None;
+        }
+        return Some(total_u64.min(86_400) as u32);
+    }
+
+    // 2. Unit-suffixed expressions like "30s", "1h30m", "2m 15s", "1h30"
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains('h') || lower.contains('m') || lower.contains('s') {
+        let mut total_secs = 0.0f64;
+        let mut num_buf = String::new();
+        let mut last_unit: Option<char> = None;
+        let mut seen_any = false;
+
+        for ch in lower.chars() {
+            if ch.is_ascii_digit() || ch == '.' {
+                num_buf.push(ch);
+            } else if matches!(ch, 'h' | 'm' | 's') {
+                if num_buf.is_empty() {
+                    return None;
+                }
+                let val = num_buf.parse::<f64>().ok()?;
+                num_buf.clear();
+                let mul = match ch {
+                    'h' => 3600.0,
+                    'm' => 60.0,
+                    's' => 1.0,
+                    _ => unreachable!(),
+                };
+                total_secs += val * mul;
+                last_unit = Some(ch);
+                seen_any = true;
+            } else if ch.is_ascii_whitespace() {
+                continue;
+            } else {
+                return None;
+            }
+        }
+
+        if !num_buf.is_empty() {
+            let val = num_buf.parse::<f64>().ok()?;
+            let mul = match last_unit {
+                Some('h') => 60.0,
+                Some('m') => 1.0,
+                _ => 60.0,
+            };
+            total_secs += val * mul;
+            seen_any = true;
+        }
+
+        if !seen_any || !total_secs.is_finite() || total_secs < 1.0 {
+            return None;
+        }
+        return Some(total_secs.round().clamp(1.0, 86_400.0) as u32);
+    }
+
+    // 3. Plain number (integer or decimal) treated as minutes
+    let mins = trimmed.parse::<f64>().ok()?;
+    if !mins.is_finite() || mins <= 0.0 {
+        return None;
+    }
+    let secs = (mins * 60.0).round();
+    if secs < 1.0 {
+        return None;
+    }
+    Some(secs.clamp(1.0, 86_400.0) as u32)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MagneticSnapResult {
     pub left: f32,
@@ -11521,6 +12010,7 @@ mod tests {
             app_match_hint: "Zalo".to_string(),
             unread_count: 0,
             silent,
+            winrt_id: None,
         };
 
         // Silent seed populates history without popping a live banner
@@ -11546,6 +12036,100 @@ mod tests {
         assert!(ui.on_wheel(-120).is_empty());
         assert_eq!(ui.expanded_panel, ExpandedPanel::Notifications);
         assert!(ui.notif_history.iter().all(|n| !n.unread));
+    }
+
+    #[test]
+    fn notification_clear_all_and_remove_emit_system_sync_and_clip_scrolled_rows() {
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(AppConfig::default(), hw);
+        for i in 1..=6u64 {
+            ui.on_notification(NotifBanner {
+                id: i,
+                app_name: "Zalo".to_string(),
+                title: format!("Msg {i}"),
+                body: format!("Body {i}"),
+                accent_hex: "#0068FF",
+                badge_text: "Z",
+                target_hwnd: 0,
+                app_match_hint: "Zalo".to_string(),
+                unread_count: 0,
+                silent: false,
+                winrt_id: Some(100 + i as u32),
+            });
+        }
+        ui.expanded = true;
+        ui.expanded_panel = ExpandedPanel::Notifications;
+        ui.notif_scroll_y = 42.0;
+        ui.notif_max_scroll = 90.0;
+
+        // A scrolled row extending above clip_top must be clipped out of the header Clear All area
+        let clip_rect = RectF {
+            x: 10.0,
+            y: 52.0,
+            w: 400.0,
+            h: 204.0,
+        };
+        let scrolled_row = RectF {
+            x: 20.0,
+            y: 16.0,
+            w: 340.0,
+            h: 42.0,
+        };
+        let clr_rect = RectF {
+            x: 150.0,
+            y: 15.0,
+            w: 72.0,
+            h: 22.0,
+        };
+        let clipped_row = scrolled_row.intersect(clip_rect).expect("partially visible row");
+        assert!(clipped_row.y >= clip_rect.y);
+        assert!(!clipped_row.contains(clr_rect.x + 10.0, clr_rect.y + 10.0));
+
+        // Simulate clicking single-item remove button
+        ui.widgets.clear();
+        let rm_rect = RectF {
+            x: 350.0,
+            y: 60.0,
+            w: 22.0,
+            h: 22.0,
+        };
+        ui.widgets.push(HitItem {
+            rect: rm_rect,
+            action: WidgetAction::NotifRemoveItem(0),
+        });
+        let (eff_rm, can_drag_rm) = ui.on_mouse_down(360.0, 70.0);
+        assert!(!can_drag_rm);
+        assert_eq!(ui.notif_history.len(), 5);
+        assert!(eff_rm
+            .iter()
+            .any(|e| matches!(e, UiEffect::RemoveSystemNotification(106))));
+
+        // Simulate clicking Clear All button even when a clipped row exists in widgets
+        ui.widgets.clear();
+        ui.widgets.push(HitItem {
+            rect: clipped_row,
+            action: WidgetAction::NotifOpenItem(0),
+        });
+        ui.widgets.push(HitItem {
+            rect: clr_rect,
+            action: WidgetAction::NotifClearAll,
+        });
+        let (eff_clr, can_drag_clr) = ui.on_mouse_down(clr_rect.x + 12.0, clr_rect.y + 10.0);
+        assert!(!can_drag_clr);
+        assert!(ui.notif_history.is_empty());
+        assert!(ui.active_notif.is_none());
+        assert_eq!(ui.notif_scroll_y, 0.0);
+        assert_eq!(ui.notif_max_scroll, 0.0);
+        assert!(eff_clr
+            .iter()
+            .any(|e| matches!(e, UiEffect::ClearNotifications)));
     }
 
     #[test]
@@ -11847,5 +12431,124 @@ mod tests {
         let (_w, h, _r) = ui.target_size();
         // 2 * 16.128 + 22.0 = ~54 DIP (ample room for Vietnamese descenders & dot-below diacritics)
         assert!(h >= 52.0, "expected >= 52.0 DIP for 2-subline lyric pill, got {h}");
+    }
+
+    #[test]
+    fn focus_duration_parser_and_formatter_handle_custom_inputs() {
+        assert_eq!(parse_focus_duration_secs("10"), Some(600));
+        assert_eq!(parse_focus_duration_secs("45"), Some(2700));
+        assert_eq!(parse_focus_duration_secs("90"), Some(5400));
+        assert_eq!(parse_focus_duration_secs("1.5"), Some(90));
+        assert_eq!(parse_focus_duration_secs("0.5"), Some(30));
+        assert_eq!(parse_focus_duration_secs("25:00"), Some(1500));
+        assert_eq!(parse_focus_duration_secs("1:30"), Some(90));
+        assert_eq!(parse_focus_duration_secs("0:45"), Some(45));
+        assert_eq!(parse_focus_duration_secs("1:30:00"), Some(5400));
+        assert_eq!(parse_focus_duration_secs("2:05:30"), Some(7530));
+        assert_eq!(parse_focus_duration_secs("30s"), Some(30));
+        assert_eq!(parse_focus_duration_secs("1h30m"), Some(5400));
+        assert_eq!(parse_focus_duration_secs("1h 30m 15s"), Some(5415));
+        assert_eq!(parse_focus_duration_secs("1h30"), Some(5400));
+        assert_eq!(parse_focus_duration_secs("2m30s"), Some(150));
+        assert_eq!(parse_focus_duration_secs(""), None);
+        assert_eq!(parse_focus_duration_secs("0"), None);
+        assert_eq!(parse_focus_duration_secs("0:00"), None);
+        assert_eq!(parse_focus_duration_secs("abc"), None);
+
+        assert_eq!(format_focus_clock(45), "00:45");
+        assert_eq!(format_focus_clock(1500), "25:00");
+        assert_eq!(format_focus_clock(5400), "1:30:00");
+    }
+
+    #[test]
+    fn focus_timer_custom_typing_steppers_wheel_and_start_commit() {
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let cfg = AppConfig {
+            focus_duration_secs: 18 * 60,
+            instant_collapse: true,
+            ..Default::default()
+        };
+        let mut ui = UiState::new(cfg, hw);
+        assert_eq!(ui.focus_total_secs, 18 * 60);
+        assert_eq!(ui.focus_rem_secs, 18 * 60);
+
+        ui.expanded = true;
+        ui.expanded_panel = ExpandedPanel::Focus;
+        let edit_rect = RectF {
+            x: 200.0,
+            y: 60.0,
+            w: 78.0,
+            h: 24.0,
+        };
+        let run_rect = RectF {
+            x: 220.0,
+            y: 120.0,
+            w: 84.0,
+            h: 30.0,
+        };
+        let plus_rect = RectF {
+            x: 285.0,
+            y: 60.0,
+            w: 24.0,
+            h: 24.0,
+        };
+        ui.widgets.push(HitItem {
+            rect: edit_rect,
+            action: WidgetAction::FocusField(FieldId::FocusDuration),
+        });
+        ui.widgets.push(HitItem {
+            rect: run_rect,
+            action: WidgetAction::FocusToggleRun,
+        });
+        ui.widgets.push(HitItem {
+            rect: plus_rect,
+            action: WidgetAction::FocusAdjustSecs(60),
+        });
+
+        // Clicking the duration field arms replace-on-type & prevents auto-collapse on cursor leave
+        let (eff_f, _) = ui.on_mouse_down(220.0, 70.0);
+        assert_eq!(ui.focused_field, Some(FieldId::FocusDuration));
+        assert_eq!(ui.edit_buffer, "18:00");
+        assert!(eff_f.iter().any(|e| matches!(e, UiEffect::SetFocusable(true))));
+        ui.on_hover_leave();
+        assert!(ui.expanded, "must not auto-collapse while typing custom timer");
+
+        // First typed char replaces prefilled "18:00" cleanly -> type "12:30"
+        for ch in "12:30".chars() {
+            ui.on_char(ch);
+        }
+        assert_eq!(ui.edit_buffer, "12:30");
+
+        // Clicking Start directly commits "12:30" (750s) and starts running immediately!
+        let (eff_start, _) = ui.on_mouse_down(240.0, 130.0);
+        assert_eq!(ui.focused_field, None);
+        assert_eq!(ui.focus_total_secs, 750);
+        assert_eq!(ui.focus_rem_secs, 750);
+        assert_eq!(ui.config.focus_duration_secs, 750);
+        assert!(ui.focus_running);
+        assert!(eff_start.iter().any(|e| matches!(e, UiEffect::SaveConfig)));
+        assert!(eff_start.iter().any(|e| matches!(e, UiEffect::SetFocusable(false))));
+
+        // Clicking '+' steps duration up by 60s
+        let (eff_plus, _) = ui.on_mouse_down(295.0, 70.0);
+        assert_eq!(ui.focus_total_secs, 810);
+        assert_eq!(ui.focus_rem_secs, 810);
+        assert!(!ui.focus_running);
+        assert!(eff_plus.iter().any(|e| matches!(e, UiEffect::SaveConfig)));
+
+        // Wheeling over the duration box adjusts duration without changing expanded panel
+        ui.mouse_x = 220.0;
+        ui.mouse_y = 70.0;
+        let eff_w = ui.on_wheel(-120);
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Focus);
+        assert_eq!(ui.focus_total_secs, 750);
+        assert!(eff_w.iter().any(|e| matches!(e, UiEffect::SaveConfig)));
     }
 }

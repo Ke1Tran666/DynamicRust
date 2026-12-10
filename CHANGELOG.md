@@ -2,6 +2,24 @@
 
 All notable changes to **Rustamic (Dynamic Rust)** are documented in this file.
 
+## [Fork Custom] - 2026-12-10
+
+### Added
+- **Web Browsing Mode YouTube AdBlock (`src/config.rs`, `src/browser_bridge.rs`, `src/ui.rs`, `src/media.rs`, `browser-extension/` v1.1.0)**:
+  - Added `block_youtube_ads` (`YT AdBlock` / `Chặn QC YT` pill in **Settings Studio → Web Browsing Mode**) synced live over `127.0.0.1:27184` (`/status` and `/poll`) to the companion Manifest V3 extension.
+  - Added 3-layer ad blocking on `www.youtube.com` and `music.youtube.com`: `MAIN`-world `yt-adblock-main.js` stripping `adPlacements` / `playerAds` / `adSlots` from `ytInitialPlayerResponse` and `/youtubei/v1/player`, cosmetic CSS hiding of banner/feed/companion ads, and an instant mute + fast-forward + auto-skip fallback with original mute/speed restoration and blocked-ad counter in the extension popup.
+  - Filtered ad session titles (`Advertisement`, `Quảng cáo`, `Sponsored`) inside `media.rs` when Web Browsing Mode is active.
+- **Customizable Focus Timer (`src/ui.rs`, `src/config.rs`, `src/win_app.rs`)**:
+  - Replaced fixed presets-only timer with free custom duration editing (`1s – 24h`) via clickable duration pill or large countdown clock (supporting minutes, decimals, `MM:SS`, `HH:MM:SS`, and `h`/`m`/`s` units), centered vector `−` / `+` circular steppers, mouse-wheel adjustment over timer controls, `H:MM:SS` clock formatting, and config persistence (`focus_duration_secs`).
+  - Strengthened Windows overlay focus acquisition (`AllowSetForegroundWindow` + `SetFocus`) and paused auto-collapse while editing text inputs.
+
+### Fixed
+- **Notifications Panel "Clear All" & Action Center Sync (`src/ui.rs`, `src/notifications.rs`, `src/win_app.rs`, `src/linux/`, `src/macos/`)**:
+  - Clipped scrolled notification row hitboxes (`RectF::intersect`) strictly to the list viewport and registered `NotifClearAll` after the list so scrolled rows can never intercept clicks on the **Clear All** (`Xóa hết`) button; clamped header width against `pin_rect` and added a subtle scroll thumb indicator.
+  - Synced **Clear All** and single-item removal with `NotificationController` pending queues and Windows Action Center (`UserNotificationListener::ClearNotifications` / `RemoveNotification`).
+- **Cross-Platform CI Clippy (`src/vpn.rs`, `src/ui.rs`)**:
+  - Scoped `use std::sync::mpsc` to Windows `mod platform` in `src/vpn.rs` and added non-Windows `allow(dead_code)` on Windows-only `UiEffect` payloads (`RemoveSystemNotification`, `VpnConnectServer`) so `cargo clippy --all-targets -- -D warnings` passes cleanly on Windows, Linux, and macOS.
+
 ## [Fork Custom] - 2026-12-09
 
 *Derivative fork based on [AndrewQng/DynamicRust](https://github.com/AndrewQng/DynamicRust) `v1.7.2` under `GPL-3.0-only` (see [NOTICE](NOTICE)).*

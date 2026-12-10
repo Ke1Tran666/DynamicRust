@@ -1,5 +1,178 @@
 (() => {
   const host = location.hostname.toLowerCase();
+  const isYouTubeHost = host.includes('youtube.com');
+
+  const YT_ADBLOCK_STYLE_ID = 'rustamic-yt-adblock-style';
+  const YT_ADBLOCK_STORAGE_KEY = 'rustamic_yt_adblock';
+  const YT_ADBLOCK_CSS = `
+    ytd-ad-slot-renderer,
+    ytd-in-feed-ad-layout-renderer,
+    ytd-banner-promo-renderer,
+    ytd-banner-promo-renderer-background,
+    ytd-promoted-sparkles-web-renderer,
+    ytd-promoted-video-renderer,
+    ytd-compact-promoted-video-renderer,
+    ytd-display-ad-renderer,
+    ytd-companion-slot-renderer,
+    ytd-action-companion-ad-renderer,
+    ytd-player-legacy-desktop-watch-ads-renderer,
+    ytd-engagement-panel-section-list-renderer[target-id="engagement-panel-ads"],
+    ytd-merch-shelf-renderer,
+    ytd-statement-banner-renderer,
+    ytm-promoted-sparkles-web-renderer,
+    ytmusic-mealbar-promo-renderer,
+    #masthead-ad,
+    #player-ads,
+    .ytd-mealbar-promo-renderer,
+    .ytp-ad-overlay-container,
+    .ytp-ad-message-container,
+    .ytp-featured-product,
+    .ytp-suggested-action {
+      display: none !important;
+    }
+  `;
+
+  let ytAdblockEnabled = false;
+  let savedAdPlayback = null;
+  let adTickTimer = null;
+  let lastAdReportAt = 0;
+
+  function reportAdBlocked() {
+    const now = Date.now();
+    if (now - lastAdReportAt < 1800) return;
+    lastAdReportAt = now;
+    if (!chrome?.runtime?.id) return;
+    chrome.runtime.sendMessage({ type: 'rustamic-ad-blocked' }).catch(() => {});
+  }
+
+  function applyCosmeticAdblock(enabled) {
+    if (!isYouTubeHost) return;
+    const existing = document.getElementById(YT_ADBLOCK_STYLE_ID);
+    if (enabled) {
+      if (!existing) {
+        const style = document.createElement('style');
+        style.id = YT_ADBLOCK_STYLE_ID;
+        style.textContent = YT_ADBLOCK_CSS;
+        (document.head || document.documentElement)?.appendChild(style);
+      }
+    } else if (existing) {
+      existing.remove();
+    }
+  }
+
+  function restorePlaybackAfterAd() {
+    if (adTickTimer) {
+      clearInterval(adTickTimer);
+      adTickTimer = null;
+    }
+    if (!savedAdPlayback) return;
+    const video = document.querySelector('video.html5-main-video');
+    if (video) {
+      try {
+        video.muted = savedAdPlayback.muted;
+        if (Number.isFinite(savedAdPlayback.rate) && savedAdPlayback.rate > 0) {
+          video.playbackRate = savedAdPlayback.rate;
+        }
+      } catch {
+        // Ignore media state errors
+      }
+    }
+    savedAdPlayback = null;
+  }
+
+  function sweepYouTubeAds() {
+    if (!isYouTubeHost || !ytAdblockEnabled) {
+      restorePlaybackAfterAd();
+      return;
+    }
+
+    const player = document.querySelector('#movie_player, .html5-video-player');
+    const adShowing = Boolean(
+      player &&
+        (player.classList.contains('ad-showing') ||
+          player.classList.contains('ad-interrupting') ||
+          document.querySelector('.ytp-ad-player-overlay, .ytp-ad-player-overlay-layout'))
+    );
+
+    // Click any visible skip button immediately
+    const skipBtn = document.querySelector(
+      '.ytp-skip-ad-button, .ytp-ad-skip-button, .ytp-ad-skip-button-modern, .ytp-ad-skip-button-slot button, button.ytp-skip-ad-button__text'
+    );
+    if (skipBtn && skipBtn.offsetParent !== null) {
+      skipBtn.click();
+      reportAdBlocked();
+    }
+
+    // Dismiss anti-adblock popup dialog if one appears and keep playback moving
+    const enforcement = document.querySelector('ytd-enforcement-message-view-model');
+    if (enforcement) {
+      const dialog = enforcement.closest('tp-yt-paper-dialog');
+      if (dialog) dialog.remove();
+      document.querySelector('tp-yt-iron-overlay-backdrop')?.remove();
+      const v = document.querySelector('video.html5-main-video');
+      if (v && v.paused) {
+        v.play().catch(() => {});
+      }
+    }
+
+    if (adShowing) {
+      const video = document.querySelector('video.html5-main-video');
+      if (video) {
+        if (!savedAdPlayback) {
+          savedAdPlayback = {
+            muted: video.muted,
+            rate: video.playbackRate || 1,
+          };
+          reportAdBlocked();
+        }
+        try {
+          if (!video.muted) video.muted = true;
+          if (Number.isFinite(video.duration) && video.duration > 0 && video.duration < 600) {
+            const target = Math.max(video.duration - 0.05, 0);
+            if (video.currentTime < target - 0.1) {
+              video.currentTime = target;
+            }
+          }
+          if (video.playbackRate < 16) {
+            video.playbackRate = 16;
+          }
+        } catch {
+          // Ignore seek/rate clamps
+        }
+      }
+      if (!adTickTimer) {
+        adTickTimer = setInterval(sweepYouTubeAds, 200);
+      }
+    } else {
+      restorePlaybackAfterAd();
+    }
+  }
+
+  function setYouTubeAdblock(enabled) {
+    if (!isYouTubeHost) return;
+    ytAdblockEnabled = Boolean(enabled);
+    try {
+      localStorage.setItem(YT_ADBLOCK_STORAGE_KEY, ytAdblockEnabled ? '1' : '0');
+    } catch {
+      // Ignore storage errors
+    }
+    window.dispatchEvent(
+      new CustomEvent('rustamic-yt-adblock-toggle', { detail: { enabled: ytAdblockEnabled } })
+    );
+    applyCosmeticAdblock(ytAdblockEnabled);
+    sweepYouTubeAds();
+  }
+
+  if (isYouTubeHost) {
+    window.addEventListener('rustamic-yt-ad-stripped', () => {
+      if (ytAdblockEnabled) reportAdBlocked();
+    });
+    if (chrome?.storage?.local) {
+      chrome.storage.local.get({ ytAdblock: false }, (res) => {
+        setYouTubeAdblock(Boolean(res?.ytAdblock));
+      });
+    }
+  }
 
   function isPressed(el) {
     if (!el) return false;
@@ -207,6 +380,13 @@
   }
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (msg?.type === 'rustamic-config') {
+      if (typeof msg.ytAdblock === 'boolean') {
+        setYouTubeAdblock(msg.ytAdblock);
+      }
+      sendResponse({ ok: true });
+      return true;
+    }
     if (msg?.type !== 'rustamic-cmd') return false;
     const st = readSiteState();
     if (!st) {
@@ -233,6 +413,9 @@
 
   let debounceTimer = null;
   const observer = new MutationObserver(() => {
+    if (ytAdblockEnabled) {
+      sweepYouTubeAds();
+    }
     if (debounceTimer) clearTimeout(debounceTimer);
     debounceTimer = setTimeout(() => void pushState(false), 300);
   });

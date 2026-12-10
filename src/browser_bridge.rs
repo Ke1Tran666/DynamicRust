@@ -47,6 +47,7 @@ struct BridgeState {
     media: Option<BrowserMediaState>,
     media_at: Option<Instant>,
     last_poll_at: Option<Instant>,
+    yt_adblock: bool,
 }
 
 impl Default for BridgeState {
@@ -57,6 +58,7 @@ impl Default for BridgeState {
             media: None,
             media_at: None,
             last_poll_at: None,
+            yt_adblock: false,
         }
     }
 }
@@ -103,6 +105,26 @@ pub fn is_client_connected() -> bool {
     };
     g.last_poll_at
         .is_some_and(|at| at.elapsed() <= MAX_POLL_AGE)
+}
+
+pub fn set_youtube_adblock(enabled: bool) {
+    let h = hub();
+    let Ok(mut g) = h.mu.lock() else {
+        return;
+    };
+    if g.yt_adblock != enabled {
+        g.yt_adblock = enabled;
+        g.seq = g.seq.wrapping_add(1).max(1);
+        h.cv.notify_all();
+    }
+}
+
+pub fn youtube_adblock_enabled() -> bool {
+    hub()
+        .mu
+        .lock()
+        .map(|g| g.yt_adblock)
+        .unwrap_or(false)
 }
 
 pub fn send_command(cmd: &str) -> bool {
@@ -222,7 +244,9 @@ fn handle_client(mut stream: TcpStream, on_state_change: Arc<dyn Fn() + Send + S
     }
 
     if method.eq_ignore_ascii_case("GET") && path.starts_with("/status") {
-        write_http_response(&mut stream, "200 OK", r#"{"ok":true,"app":"rustamic"}"#, origin);
+        let yt_adblock = youtube_adblock_enabled();
+        let json = format!(r#"{{"ok":true,"app":"rustamic","yt_adblock":{yt_adblock}}}"#);
+        write_http_response(&mut stream, "200 OK", &json, origin);
         return;
     }
 
@@ -243,13 +267,14 @@ fn handle_client(mut stream: TcpStream, on_state_change: Arc<dyn Fn() + Send + S
         }
         g.last_poll_at = Some(Instant::now());
         let next_cmd = g.cmds.iter().find(|(s, _)| *s > after).cloned();
+        let yt_adblock = g.yt_adblock;
         let (resp_seq, cmd_json) = if let Some((s, c)) = next_cmd {
             (s, format!("\"{c}\""))
         } else {
             (g.seq, "null".to_string())
         };
         drop(g);
-        let json = format!(r#"{{"seq":{resp_seq},"cmd":{cmd_json}}}"#);
+        let json = format!(r#"{{"seq":{resp_seq},"cmd":{cmd_json},"yt_adblock":{yt_adblock}}}"#);
         write_http_response(&mut stream, "200 OK", &json, origin);
         return;
     }
@@ -347,5 +372,18 @@ mod tests {
         assert!(is_host_allowed(None));
         assert!(!is_host_allowed(Some("evil.attacker.com:27184")));
         assert!(!is_host_allowed(Some("localhost:27184")));
+    }
+
+    #[test]
+    fn youtube_adblock_flag_updates_and_bumps_poll_sequence() {
+        set_youtube_adblock(false);
+        assert!(!youtube_adblock_enabled());
+        let seq_before = hub().mu.lock().unwrap().seq;
+        set_youtube_adblock(true);
+        assert!(youtube_adblock_enabled());
+        let seq_after = hub().mu.lock().unwrap().seq;
+        assert!(seq_after > seq_before);
+        set_youtube_adblock(false);
+        assert!(!youtube_adblock_enabled());
     }
 }

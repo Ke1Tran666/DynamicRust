@@ -40,12 +40,13 @@ use windows::Win32::UI::Input::{
     RegisterRawInputDevices, RAWINPUTDEVICE, RIDEV_INPUTSINK, RIDEV_REMOVE,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, VK_CAPITAL, VK_CONTROL, VK_NUMLOCK,
-    VK_SHIFT,
+    GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CAPITAL, VK_CONTROL,
+    VK_NUMLOCK, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, FindWindowW,
+    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    FindWindowExW, FindWindowW, ASFW_ANY,
     GetClassNameW, GetCursorPos, GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowRect,
     IsWindow, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, MsgWaitForMultipleObjectsEx,
     PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
@@ -998,7 +999,9 @@ fn set_window_focusable(hwnd: HWND, focusable: bool) {
         };
         SetWindowLongW(hwnd, GWL_EXSTYLE, next);
         if focusable {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
             let _ = SetForegroundWindow(hwnd);
+            let _ = SetFocus(hwnd);
         }
     }
 }
@@ -1249,6 +1252,7 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 }
                 ctx.media_ctrl
                     .set_web_browsing_mode(ctx.ui.config.web_browsing_mode);
+                crate::browser_bridge::set_youtube_adblock(ctx.ui.config.youtube_adblock_active());
                 ctx.media_ctrl
                     .set_spotify_client_id(&ctx.ui.config.spotify_client_id);
                 if (ctx.ui.config.show_sys_stats && !prev_sys)
@@ -1361,6 +1365,12 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
             } => {
                 notifications::activate_notification_target(target_hwnd, &app_match_hint);
             }
+            UiEffect::ClearNotifications => {
+                ctx.notif_ctrl.clear_all();
+            }
+            UiEffect::RemoveSystemNotification(uid) => {
+                ctx.notif_ctrl.remove_system_notification(uid);
+            }
             UiEffect::ActivateMediaSource => {
                 if ctx.ui.media.has_session {
                     notifications::activate_media_target(
@@ -1407,6 +1417,9 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                     .hide_native_flag
                     .store(ctx.ui.config.hide_native_notifications, Ordering::Relaxed);
                 let _ = ctx.notif_ctrl.wake_tx.send(NotifWake::ConfigChanged);
+                ctx.media_ctrl
+                    .set_web_browsing_mode(ctx.ui.config.web_browsing_mode);
+                crate::browser_bridge::set_youtube_adblock(ctx.ui.config.youtube_adblock_active());
                 ctx.sys_ctrl.trigger_refresh();
                 ctx.perf.update_from_config(&ctx.ui.config);
                 ctx.ui.hardware = ctx.perf.profile(&ctx.ui.config);
@@ -2408,6 +2421,7 @@ pub fn run() {
     let hwnd_raw = hwnd.0 as isize;
     let media_ctrl =
         media::start_media_service(hwnd_raw, WM_APP_MEDIA, initial_cfg.web_browsing_mode);
+    crate::browser_bridge::set_youtube_adblock(initial_cfg.youtube_adblock_active());
     let lyrics_ctrl = lyrics::start_lyrics_service(hwnd_raw, WM_APP_LYRICS);
     let notif_ctrl = notifications::start_notification_service(
         hwnd_raw,

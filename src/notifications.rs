@@ -60,6 +60,8 @@ pub struct NotifBanner {
     pub unread_count: u32,
     /// If true, seed into notification history quietly without popping a live banner.
     pub silent: bool,
+    /// Optional Windows Action Center (`UserNotificationListener`) ID for syncing dismissals.
+    pub winrt_id: Option<u32>,
 }
 
 pub struct NotificationController {
@@ -78,6 +80,17 @@ impl NotificationController {
             Vec::new()
         }
     }
+
+    pub fn clear_all(&self) {
+        if let Ok(mut q) = self.pending.lock() {
+            q.clear();
+        }
+        let _ = self.wake_tx.send(NotifWake::ClearAll);
+    }
+
+    pub fn remove_system_notification(&self, winrt_id: u32) {
+        let _ = self.wake_tx.send(NotifWake::RemoveWinRt(winrt_id));
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -85,6 +98,8 @@ pub enum NotifWake {
     ToastChanged,
     ToastWindow { hwnd: isize, orig_x: i32, orig_y: i32 },
     ConfigChanged,
+    ClearAll,
+    RemoveWinRt(u32),
 }
 
 fn sanitize_notif_text(raw: &str, max_chars: usize) -> String {
@@ -1856,6 +1871,7 @@ fn extract_toast_window_banner(
             app_match_hint: hint,
             unread_count: 0,
             silent: false,
+            winrt_id: None,
         },
     ))
 }
@@ -1932,6 +1948,7 @@ fn extract_winrt_user_notification(
             app_match_hint: hint,
             unread_count: 0,
             silent,
+            winrt_id: Some(id),
         },
     ))
 }
@@ -2239,6 +2256,7 @@ pub fn start_notification_service(
                                     app_match_hint: brand.to_string(),
                                     unread_count: count,
                                     silent: false,
+                                    winrt_id: None,
                                 });
                             }
                         }
@@ -2298,6 +2316,31 @@ pub fn start_notification_service(
                         }
                     }
                     NotifWake::ConfigChanged => {}
+                    NotifWake::ClearAll => {
+                        if let Ok(mut q) = pending_ref.lock() {
+                            q.clear();
+                        }
+                        if winrt_allowed {
+                            if let Some(ref listener) = winrt_listener {
+                                if listener.ClearNotifications().is_ok() {
+                                    if let Ok(mut seen) = seen_toasts.lock() {
+                                        seen.clear();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    NotifWake::RemoveWinRt(uid) => {
+                        if winrt_allowed {
+                            if let Some(ref listener) = winrt_listener {
+                                if listener.RemoveNotification(uid).is_ok() {
+                                    if let Ok(mut seen) = seen_toasts.lock() {
+                                        seen.remove(&uid);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 };
 
                 match wake_rx.recv_timeout(next_wait) {

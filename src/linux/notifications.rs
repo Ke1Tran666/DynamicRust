@@ -18,12 +18,21 @@ pub struct NotifBanner {
     pub app_match_hint: String,
     pub unread_count: u32,
     pub silent: bool,
+    pub winrt_id: Option<u32>,
 }
 
 pub struct NotificationController {
     pub latest: Arc<Mutex<Option<NotifBanner>>>,
     pub enabled_flag: Arc<AtomicBool>,
     pub wake_tx: Sender<NotifWake>,
+}
+
+impl NotificationController {
+    pub fn clear_all(&self) {
+        if let Ok(mut g) = self.latest.lock() {
+            *g = None;
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -276,6 +285,7 @@ pub fn start_notification_service(
                             app_match_hint,
                             unread_count: 0,
                             silent: false,
+                            winrt_id: None,
                         };
                         if let Ok(mut g) = latest_bg.lock() {
                             *g = Some(banner);

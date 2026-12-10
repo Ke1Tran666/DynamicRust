@@ -1,7 +1,7 @@
 #![cfg_attr(not(target_os = "windows"), allow(dead_code))]
 
 use std::collections::HashMap;
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
 pub type VpnCountrySummary = (String, String, usize);
@@ -190,6 +190,7 @@ mod platform {
     use std::ffi::c_void;
     use std::os::windows::process::CommandExt;
     use std::process::Command;
+    use std::sync::mpsc;
     use windows::core::{w, PCWSTR};
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::Networking::WinHttp::{
