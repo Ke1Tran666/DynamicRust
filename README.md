@@ -25,6 +25,7 @@
 
 <p>
   <a href="#-preview">Preview</a> ·
+  <a href="docs/USAGE.md">Hướng dẫn sử dụng</a> ·
   <a href="#-whats-new-in-this-fork">Fork Highlights</a> ·
   <a href="#-features">Features</a> ·
   <a href="#-browser-extension-youtube-adblock--media-bridge">Browser Extension</a> ·
