@@ -21,7 +21,7 @@ function updateAdblockUi(enabled, blockedCount) {
 let busy = false;
 let confirmTimer = null;
 
-function setVisualState(mode) {
+function setVisualState(mode, tabCount = 0, isPrimary = true) {
   pill.classList.remove('is-connecting', 'is-connected');
   if (mode === 'connecting') {
     pill.classList.add('is-connecting');
@@ -29,7 +29,13 @@ function setVisualState(mode) {
     connectBar.classList.add('active');
   } else if (mode === 'connected') {
     pill.classList.add('is-connected');
-    statusText.textContent = 'Connected';
+    if (!isPrimary) {
+      statusText.textContent = tabCount > 0 ? `Standby · ${tabCount} tab${tabCount > 1 ? 's' : ''}` : 'Standby';
+    } else if (tabCount > 0) {
+      statusText.textContent = `Connected · ${tabCount} tab${tabCount > 1 ? 's' : ''}`;
+    } else {
+      statusText.textContent = 'Connected';
+    }
     connectBar.classList.remove('active');
   } else {
     statusText.textContent = 'Offline';
@@ -56,6 +62,8 @@ async function checkConnection(isManual) {
   let connected = false;
   let ytAdblock = false;
   let ytAdsBlocked = 0;
+  let tabCount = 0;
+  let isPrimary = true;
   try {
     const [res] = await Promise.all([
       chrome.runtime.sendMessage({
@@ -66,12 +74,14 @@ async function checkConnection(isManual) {
     connected = Boolean(res?.connected);
     ytAdblock = Boolean(res?.ytAdblock);
     ytAdsBlocked = Number(res?.ytAdsBlocked || 0);
+    tabCount = Number(res?.tabCount || 0);
+    isPrimary = res?.isPrimary !== false;
   } catch {
     connected = false;
   }
 
   btn.classList.remove('is-busy');
-  setVisualState(connected ? 'connected' : 'offline');
+  setVisualState(connected ? 'connected' : 'offline', tabCount, isPrimary);
   updateAdblockUi(ytAdblock, ytAdsBlocked);
 
   if (isManual) {

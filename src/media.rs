@@ -1,8 +1,10 @@
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use windows::core::{w, PCWSTR};
 use windows::Foundation::{
     AsyncOperationCompletedHandler, AsyncStatus, EventRegistrationToken, IAsyncOperation,
     TypedEventHandler,
@@ -17,6 +19,12 @@ use windows::Media::Control::{
 use windows::Media::MediaPlaybackAutoRepeatMode;
 use windows::Storage::Streams::{DataReader, DataReaderLoadOperation};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, WPARAM};
+use windows::Win32::Networking::WinHttp::{
+    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
+    WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
+    WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
@@ -116,6 +124,10 @@ enum MediaMsg {
         track_id: String,
         liked: bool,
     },
+    ArtworkFetched {
+        url: String,
+        bytes: Option<Arc<Vec<u8>>>,
+    },
 }
 
 pub struct MediaController {
@@ -123,6 +135,7 @@ pub struct MediaController {
     tx: Sender<MediaMsg>,
     web_browsing_mode: Arc<AtomicBool>,
     spotify_client_id: Arc<Mutex<String>>,
+    active_bridge_tab: Arc<Mutex<Option<(String, i64)>>>,
 }
 
 impl MediaController {
@@ -149,6 +162,37 @@ impl MediaController {
 
     pub fn trigger_spotify_sync(&self) {
         let _ = self.tx.send(MediaMsg::TriggerSpotifySync);
+    }
+
+    /// Focuses the exact browser window & tab when the active source is tracked by the
+    /// Rustamic Media Bridge extension. Returns `false` when the active source is an SMTC app.
+    pub fn try_focus_active_bridge_tab(&self) -> bool {
+        let target = self
+            .active_bridge_tab
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        if let Some((client_id, tab_id)) = target {
+            crate::browser_bridge::send_tab_command(&client_id, tab_id, "focus_tab", None)
+        } else {
+            false
+        }
+    }
+
+    /// Closes ONLY the active browser tab tracked by the Rustamic Media Bridge extension.
+    pub fn try_close_active_bridge_tab(&self) -> bool {
+        let target = self
+            .active_bridge_tab
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        if let Some((client_id, tab_id)) = target {
+            let ok = crate::browser_bridge::send_tab_command(&client_id, tab_id, "close_tab", None);
+            let _ = self.tx.send(MediaMsg::SmcEvent);
+            ok
+        } else {
+            false
+        }
     }
 }
 
@@ -638,6 +682,15 @@ fn is_browsing_feed_clip(
         return true;
     }
     // Explicit social-platform titles are feed posts/Reels even when the site populates `artist`
+    if low.contains("| facebook")
+        || low.contains("- facebook")
+        || low.contains("• facebook")
+        || low.starts_with("facebook")
+        || low == "watch"
+        || low.starts_with("reels ")
+    {
+        return true;
+    }
     for suffix in [
         "• threads",
         "- threads",
@@ -692,6 +745,515 @@ fn is_browsing_feed_clip(
         return true;
     }
     low.starts_with("http://") || low.starts_with("https://")
+}
+
+/// Identifies an isolated media source in the unified `1/N` list:
+/// either a desktop SMTC app or an individual browser tab from the primary profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UnifiedSourceKey {
+    Smtc(String),
+    BridgeTab(String, i64),
+}
+
+#[derive(Debug, Clone)]
+struct UnifiedCandidate {
+    key: UnifiedSourceKey,
+    is_playing: bool,
+    /// 3 = dedicated desktop music app, 2 = web music (YT Music/Spotify Web/SoundCloud),
+    /// 1 = YouTube video / generic browser SMTC, 0 = social feed / Shorts / Reels.
+    priority_tier: u8,
+    is_current: bool,
+    last_played_ms: u64,
+}
+
+enum UnifiedEntry {
+    Bridge {
+        client_id: String,
+        browser: String,
+        tab: Box<crate::browser_bridge::BrowserTabMedia>,
+        updated_at: Option<Instant>,
+    },
+    Smtc {
+        app_id: String,
+        session: GlobalSystemMediaTransportControlsSession,
+        is_playing: bool,
+        is_current: bool,
+    },
+}
+
+impl UnifiedEntry {
+    fn key(&self) -> UnifiedSourceKey {
+        match self {
+            UnifiedEntry::Bridge { client_id, tab, .. } => {
+                UnifiedSourceKey::BridgeTab(client_id.clone(), tab.tab_id)
+            }
+            UnifiedEntry::Smtc { app_id, .. } => UnifiedSourceKey::Smtc(app_id.clone()),
+        }
+    }
+
+    fn candidate(&self) -> UnifiedCandidate {
+        match self {
+            UnifiedEntry::Bridge { tab, .. } => {
+                let tier = bridge_tab_priority_tier(tab);
+                UnifiedCandidate {
+                    key: self.key(),
+                    is_playing: tab.is_playing && !tab.muted,
+                    priority_tier: tier,
+                    is_current: tab.active,
+                    last_played_ms: tab.last_played_ms,
+                }
+            }
+            UnifiedEntry::Smtc {
+                app_id,
+                is_playing,
+                is_current,
+                ..
+            } => UnifiedCandidate {
+                key: self.key(),
+                is_playing: *is_playing,
+                priority_tier: if is_dedicated_music_app_id(app_id) {
+                    3
+                } else {
+                    1
+                },
+                is_current: *is_current,
+                last_played_ms: 0,
+            },
+        }
+    }
+}
+
+fn bridge_tab_priority_tier(tab: &crate::browser_bridge::BrowserTabMedia) -> u8 {
+    match tab.source.as_str() {
+        "ytmusic" | "spotify" | "soundcloud" => 2,
+        "youtube" => {
+            if tab.is_short {
+                0
+            } else {
+                1
+            }
+        }
+        "facebook" => 0,
+        _ => {
+            if tab.is_short {
+                0
+            } else {
+                1
+            }
+        }
+    }
+}
+
+fn pretty_bridge_source(source: &str, browser: &str) -> String {
+    match source {
+        "ytmusic" => "YT Music".to_string(),
+        "youtube" => "YouTube".to_string(),
+        "spotify" => "Spotify Web".to_string(),
+        "soundcloud" => "SoundCloud".to_string(),
+        "facebook" => "Facebook".to_string(),
+        _ => prettify_app_id(browser),
+    }
+}
+
+/// Returns true when an SMTC `raw_app_id` belongs to the same browser family as the
+/// connected primary Extension profile so Chrome SMTC never duplicates or leaks Profile 2.
+fn smtc_matches_bridge_browser(raw_app_id: &str, bridge_browser: &str) -> bool {
+    match bridge_browser {
+        "chrome" => {
+            contains_ascii_ci(raw_app_id, "chrome")
+                && !contains_ascii_ci(raw_app_id, "msedge")
+                && !contains_ascii_ci(raw_app_id, "coccoc")
+                && !contains_ascii_ci(raw_app_id, "brave")
+                && !contains_ascii_ci(raw_app_id, "opera")
+                && !contains_ascii_ci(raw_app_id, "vivaldi")
+        }
+        "edge" => contains_ascii_ci(raw_app_id, "msedge") || contains_ascii_ci(raw_app_id, "edge"),
+        "coccoc" => {
+            contains_ascii_ci(raw_app_id, "coccoc") || contains_ascii_ci(raw_app_id, "browser.exe")
+        }
+        "brave" => contains_ascii_ci(raw_app_id, "brave"),
+        "opera" => contains_ascii_ci(raw_app_id, "opera"),
+        "vivaldi" => contains_ascii_ci(raw_app_id, "vivaldi"),
+        "firefox" => contains_ascii_ci(raw_app_id, "firefox"),
+        _ => is_browser_app_id(raw_app_id),
+    }
+}
+
+/// Pure, deterministic Sticky + 1/N unified source selector:
+/// 1. Honors manual user pin (`pinned_key`) from clicking `1/N` until that tab/app closes.
+/// 2. Keeps the currently shown playing source STICKY so opening/playing another YouTube or
+///    Facebook tab NEVER hijacks the tab you're listening to!
+/// 3. Otherwise picks the highest-priority actively playing source (Desktop Music > Web Music >
+///    YouTube > Facebook/Shorts).
+/// 4. When nothing is playing, keeps `active_key` sticky instead of jumping away on pause.
+fn select_best_unified_idx(
+    candidates: &[UnifiedCandidate],
+    pinned_key: Option<&UnifiedSourceKey>,
+    active_key: Option<&UnifiedSourceKey>,
+) -> Option<usize> {
+    if candidates.is_empty() {
+        return None;
+    }
+
+    if let Some(pin) = pinned_key {
+        if let Some(idx) = candidates.iter().position(|c| &c.key == pin) {
+            return Some(idx);
+        }
+    }
+
+    if let Some(active) = active_key {
+        if let Some(idx) = candidates
+            .iter()
+            .position(|c| &c.key == active && c.is_playing)
+        {
+            let active_is_desktop_music = candidates[idx].priority_tier >= 3;
+            let other_desktop_music_playing = !active_is_desktop_music
+                && candidates
+                    .iter()
+                    .any(|c| c.is_playing && c.priority_tier >= 3);
+            if !other_desktop_music_playing {
+                return Some(idx);
+            }
+        }
+    }
+
+    let mut best_playing: Option<(usize, u8, bool, u64)> = None;
+    for (idx, c) in candidates.iter().enumerate() {
+        if !c.is_playing {
+            continue;
+        }
+        let replace = match best_playing {
+            None => true,
+            Some((_, bt, bc, bl)) => {
+                c.priority_tier > bt
+                    || (c.priority_tier == bt && c.is_current && !bc)
+                    || (c.priority_tier == bt && c.is_current == bc && c.last_played_ms > bl)
+            }
+        };
+        if replace {
+            best_playing = Some((idx, c.priority_tier, c.is_current, c.last_played_ms));
+        }
+    }
+    if let Some((idx, _, _, _)) = best_playing {
+        return Some(idx);
+    }
+
+    // Nothing playing: keep previously shown source sticky so pausing never jumps to another tab
+    if let Some(active) = active_key {
+        if let Some(idx) = candidates.iter().position(|c| &c.key == active) {
+            return Some(idx);
+        }
+    }
+
+    let mut best_idle: Option<(usize, u8, bool)> = None;
+    for (idx, c) in candidates.iter().enumerate() {
+        let replace = match best_idle {
+            None => true,
+            Some((_, bt, bc)) => {
+                c.priority_tier > bt || (c.priority_tier == bt && c.is_current && !bc)
+            }
+        };
+        if replace {
+            best_idle = Some((idx, c.priority_tier, c.is_current));
+        }
+    }
+    best_idle.map(|(idx, _, _)| idx).or(Some(0))
+}
+
+fn is_valid_image_magic(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 {
+        return false;
+    }
+    // JPEG, PNG, GIF, or WebP
+    (bytes[0] == 0xFF && bytes[1] == 0xD8)
+        || (bytes[0] == 0x89 && bytes[1] == b'P' && bytes[2] == b'N' && bytes[3] == b'G')
+        || bytes.starts_with(b"GIF8")
+        || (bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP")
+}
+
+fn to_wide_media(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Safe bounded HTTPS artwork fetcher for Extension-reported browser tabs (YouTube thumbnails,
+/// Spotify Web cover art, SoundCloud artwork). Blocks non-HTTPS & private/local hosts.
+fn fetch_https_artwork(url: &str) -> Option<Arc<Vec<u8>>> {
+    let trimmed = url.trim();
+    let rest = trimmed.strip_prefix("https://")?;
+    let (host_port, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let host = host_port.split(':').next().unwrap_or("").trim();
+    let host_low = host.to_ascii_lowercase();
+    if host.is_empty()
+        || host_low == "localhost"
+        || host_low.starts_with("127.")
+        || host_low.starts_with("10.")
+        || host_low.starts_with("192.168.")
+        || host_low.starts_with("169.254.")
+        || host_low.contains("::1")
+        || host_low.ends_with(".local")
+    {
+        return None;
+    }
+
+    unsafe {
+        let session = WinHttpOpen(
+            w!("Rustamic/1.2"),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        );
+        if session.is_null() {
+            return None;
+        }
+        let _ = WinHttpSetTimeouts(session, 2500, 2500, 2500, 3000);
+        let host_w = to_wide_media(host);
+        let conn = WinHttpConnect(session, PCWSTR(host_w.as_ptr()), 443, 0);
+        if conn.is_null() {
+            let _ = WinHttpCloseHandle(session);
+            return None;
+        }
+        let path_w = to_wide_media(path);
+        let req = WinHttpOpenRequest(
+            conn,
+            w!("GET"),
+            PCWSTR(path_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            WINHTTP_FLAG_SECURE,
+        );
+        if req.is_null() {
+            let _ = WinHttpCloseHandle(conn);
+            let _ = WinHttpCloseHandle(session);
+            return None;
+        }
+        let ok = WinHttpSendRequest(req, None, None, 0, 0, 0).is_ok()
+            && WinHttpReceiveResponse(req, std::ptr::null_mut()).is_ok();
+        let mut status: u32 = 0;
+        let mut status_len = std::mem::size_of::<u32>() as u32;
+        if ok {
+            let _ = WinHttpQueryHeaders(
+                req,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                PCWSTR::null(),
+                Some(&mut status as *mut u32 as *mut std::ffi::c_void),
+                &mut status_len,
+                std::ptr::null_mut(),
+            );
+        }
+        let mut out = Vec::new();
+        if ok && (200..300).contains(&status) {
+            const MAX_ART_BYTES: usize = 2_000_000;
+            loop {
+                let mut avail: u32 = 0;
+                if WinHttpQueryDataAvailable(req, &mut avail).is_err() || avail == 0 {
+                    break;
+                }
+                let to_read = (avail as usize).min(32_768);
+                if out.len() + to_read > MAX_ART_BYTES {
+                    out.clear();
+                    break;
+                }
+                let start = out.len();
+                out.resize(start + to_read, 0);
+                let mut read_now: u32 = 0;
+                if WinHttpReadData(
+                    req,
+                    out[start..].as_mut_ptr() as *mut std::ffi::c_void,
+                    to_read as u32,
+                    &mut read_now,
+                )
+                .is_err()
+                    || read_now == 0
+                {
+                    out.truncate(start);
+                    break;
+                }
+                out.truncate(start + read_now as usize);
+            }
+        }
+        let _ = WinHttpCloseHandle(req);
+        let _ = WinHttpCloseHandle(conn);
+        let _ = WinHttpCloseHandle(session);
+        if is_valid_image_magic(&out) {
+            Some(Arc::new(out))
+        } else {
+            None
+        }
+    }
+}
+
+/// Stabilizes non-extension browser SMTC against rapid 2-tab A -> B -> A ping-pong flapping.
+#[derive(Default)]
+struct BrowserSmtcAntiFlap {
+    stable_key: String,
+    stable_since: Option<Instant>,
+    hold_until: Option<Instant>,
+}
+
+impl BrowserSmtcAntiFlap {
+    /// Returns true if `incoming_key` looks like a transient flap away from `stable_key`.
+    fn should_hold_previous(
+        &mut self,
+        incoming_key: &str,
+        is_browser: bool,
+        had_command: bool,
+        now: Instant,
+    ) -> bool {
+        if !is_browser || had_command || incoming_key.is_empty() {
+            self.stable_key = incoming_key.to_string();
+            self.stable_since = Some(now);
+            self.hold_until = None;
+            return false;
+        }
+        if incoming_key == self.stable_key {
+            self.hold_until = None;
+            return false;
+        }
+        // Only suppress sudden switches away from a track that has been playing steadily >= 2.5s
+        // for a short 900ms confirmation window so 2-tab Chromium flaps don't wipe lyrics & art!
+        if !self.stable_key.is_empty()
+            && self
+                .stable_since
+                .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_millis(2500))
+        {
+            match self.hold_until {
+                None => {
+                    self.hold_until = Some(now + Duration::from_millis(900));
+                    return true;
+                }
+                Some(until) if now < until => {
+                    return true;
+                }
+                Some(_) => {
+                    // Track stayed on the new video for >= 900ms: commit the real track switch!
+                    self.stable_key = incoming_key.to_string();
+                    self.stable_since = Some(now);
+                    self.hold_until = None;
+                    return false;
+                }
+            }
+        }
+        self.stable_key = incoming_key.to_string();
+        self.stable_since = Some(now);
+        self.hold_until = None;
+        false
+    }
+
+    fn reset(&mut self) {
+        self.stable_key.clear();
+        self.stable_since = None;
+        self.hold_until = None;
+    }
+}
+
+fn collect_unified_sources(
+    manager: &Option<GlobalSystemMediaTransportControlsSessionManager>,
+    bridge_snap: Option<&crate::browser_bridge::PrimaryBrowserSnapshot>,
+    web_browsing_mode: bool,
+) -> (Vec<UnifiedEntry>, bool) {
+    let mut entries: Vec<UnifiedEntry> = Vec::new();
+    let mut manager_failed = false;
+
+    // 1. Individual tabs from the locked primary browser profile (Chrome Profile 1, etc.)
+    if let Some(snap) = bridge_snap {
+        let mut valid_tabs: Vec<&crate::browser_bridge::BrowserTabMedia> = snap
+            .tabs
+            .iter()
+            .filter(|t| !t.title.trim().is_empty() || t.is_playing || t.duration_secs > 0.0)
+            .collect();
+        // If Web Browsing Mode is ON and the ONLY browser tab is a short social clip, keep calm
+        if web_browsing_mode
+            && valid_tabs.len() == 1
+            && valid_tabs[0].source == "facebook"
+            && valid_tabs[0].is_short
+        {
+            valid_tabs.clear();
+        }
+        for tab in valid_tabs {
+            entries.push(UnifiedEntry::Bridge {
+                client_id: snap.client_id.clone(),
+                browser: snap.browser.clone(),
+                tab: Box::new(tab.clone()),
+                updated_at: snap.updated_at,
+            });
+        }
+    }
+
+    // 2. Native SMTC apps (and browser SMTC ONLY when no matching primary Extension profile is online)
+    if let Some(ref mgr) = manager {
+        match collect_real_sessions(mgr) {
+            Ok(sessions) => {
+                let current_id = mgr
+                    .GetCurrentSession()
+                    .ok()
+                    .and_then(|curr| curr.SourceAppUserModelId().ok().map(|s| s.to_string()))
+                    .filter(|id| !is_ignored_ghost_app(id));
+
+                for s in sessions {
+                    let app_id = s
+                        .SourceAppUserModelId()
+                        .map(|v| v.to_string())
+                        .unwrap_or_default();
+                    if let Some(snap) = bridge_snap {
+                        if !snap.tabs.is_empty() && smtc_matches_bridge_browser(&app_id, &snap.browser) {
+                            // Primary profile extension owns active media in this browser family:
+                            // prevents duplicates AND blocks Profile 2 from leaking while Profile 1 has media!
+                            continue;
+                        }
+                    }
+                    let is_playing = s
+                        .GetPlaybackInfo()
+                        .ok()
+                        .and_then(|info| info.PlaybackStatus().ok())
+                        == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
+                    let is_current = current_id.as_deref() == Some(app_id.as_str());
+                    entries.push(UnifiedEntry::Smtc {
+                        app_id,
+                        session: s,
+                        is_playing,
+                        is_current,
+                    });
+                }
+            }
+            Err(_) => {
+                manager_failed = true;
+            }
+        }
+    }
+
+    (entries, manager_failed)
+}
+
+fn dispatch_bridge_tab_command(client_id: &str, tab_id: i64, cmd: &MediaCommand) -> bool {
+    match cmd {
+        MediaCommand::TogglePlay => {
+            crate::browser_bridge::send_tab_command(client_id, tab_id, "toggle_play", None)
+        }
+        MediaCommand::Next => {
+            crate::browser_bridge::send_tab_command(client_id, tab_id, "next", None)
+        }
+        MediaCommand::Previous => {
+            crate::browser_bridge::send_tab_command(client_id, tab_id, "previous", None)
+        }
+        MediaCommand::Seek(secs) => {
+            crate::browser_bridge::send_tab_command(client_id, tab_id, "seek", Some(*secs))
+        }
+        MediaCommand::ToggleShuffle => {
+            crate::browser_bridge::send_tab_command(client_id, tab_id, "toggle_shuffle", None)
+        }
+        MediaCommand::CycleRepeat => {
+            crate::browser_bridge::send_tab_command(client_id, tab_id, "cycle_repeat", None)
+        }
+        MediaCommand::ToggleLike => {
+            crate::browser_bridge::send_tab_command(client_id, tab_id, "toggle_like", None)
+        }
+        MediaCommand::SwitchSession(_) => false,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1265,6 +1827,7 @@ fn attach_manager_events(
     ok1 || ok2
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_media_thread(
     hwnd_raw: isize,
     msg_id: u32,
@@ -1273,6 +1836,7 @@ fn spawn_media_thread(
     rx: Receiver<MediaMsg>,
     web_browsing_mode: Arc<AtomicBool>,
     spotify_client_id: Arc<Mutex<String>>,
+    active_bridge_tab: Arc<Mutex<Option<(String, i64)>>>,
 ) {
     let _ = std::thread::Builder::new()
         .name("media-smtc".to_string())
@@ -1293,6 +1857,16 @@ fn spawn_media_thread(
             let mut watched_session: Option<WatchedSession> = None;
             let mut pinned_app_id: Option<String> = None;
             let mut active_app_id: Option<String> = None;
+            let mut pinned_unified: Option<UnifiedSourceKey> = None;
+            let mut active_unified: Option<UnifiedSourceKey> = None;
+            let mut bridge_art_cache: HashMap<String, (u64, Arc<Vec<u8>>)> = HashMap::new();
+            let mut bridge_art_order: Vec<String> = Vec::new();
+            let mut bridge_art_inflight: HashSet<String> = HashSet::new();
+            let mut bridge_art_retry_after: HashMap<String, Instant> = HashMap::new();
+            let mut next_bridge_art_id: u64 = 1_000_000;
+            let mut last_emitted_bridge_art_id: u64 = 0;
+            let mut last_source_was_bridge = false;
+            let mut smtc_anti_flap = BrowserSmtcAntiFlap::default();
             let mut cached_track_key = String::new();
             let mut cached_artist = String::new();
             let mut cached_album = String::new();
@@ -1329,171 +1903,375 @@ fn spawn_media_thread(
                 let mut had_command = false;
                 let mut props_changed = false;
                 let mut had_smtc_event = false;
-                let mut handle_msg = |msg: MediaMsg,
-                                      mgr: &Option<GlobalSystemMediaTransportControlsSessionManager>,
-                                      pinned: &mut Option<String>,
-                                      active_id: Option<&str>,
-                                      track_key: &str,
-                                      liked_ov: &mut Option<(String, bool)>,
-                                      tid_cache: &mut Option<(String, String)>,
-                                      checked_key: &mut String| match msg {
-                    MediaMsg::Cmd(MediaCommand::ToggleLike) => {
-                        let browser_like = active_id
-                            .is_some_and(is_browser_app_id)
-                            && crate::browser_bridge::live_state().is_some_and(|st| st.can_like);
-                        if browser_like {
-                            let _ = crate::browser_bridge::send_command("toggle_like");
-                            had_smtc_event = true;
-                        } else {
-                            let cid = spotify_client_id
-                                .lock()
-                                .map(|g| g.clone())
-                                .unwrap_or_default();
-                            if !cid.is_empty() && crate::spotify_auth::is_connected() {
-                                let tk = track_key.to_string();
-                                let cached_tid = tid_cache.as_ref().and_then(|(k, id)| {
-                                    if k == &tk {
-                                        Some(id.clone())
-                                    } else {
-                                        None
-                                    }
-                                });
-                                let cur_liked = liked_ov.as_ref().and_then(|(k, l)| {
-                                    if k == &tk {
-                                        Some(*l)
-                                    } else {
-                                        None
-                                    }
-                                });
-                                let tx_done = tx_events.clone();
-                                let _ = std::thread::Builder::new()
-                                    .name("spotify-like-toggle".to_string())
-                                    .stack_size(256 * 1024)
-                                    .spawn(move || {
-                                        let (tid, now_liked) =
-                                            if let (Some(id), Some(cur)) = (cached_tid, cur_liked) {
-                                                (id, cur)
-                                            } else if let Some((id, cur)) =
-                                                crate::spotify_auth::fetch_current_track_liked(&cid)
-                                            {
-                                                (id, cur)
-                                            } else {
-                                                return;
-                                            };
-                                        let target = !now_liked;
-                                        let liked = if crate::spotify_auth::set_track_liked(
-                                            &cid, &tid, target,
-                                        ) {
-                                            target
-                                        } else {
-                                            now_liked
-                                        };
-                                        let _ = tx_done.send(MediaMsg::SpotifyLikedResult {
-                                            track_key: tk,
-                                            track_id: tid,
-                                            liked,
-                                        });
-                                    });
+                let mut queued_msgs: Vec<MediaMsg> = Vec::new();
+                if let Some(msg) = pending_msg.take() {
+                    queued_msgs.push(msg);
+                }
+                while let Ok(msg) = rx.try_recv() {
+                    queued_msgs.push(msg);
+                }
+
+                for msg in queued_msgs {
+                    match msg {
+                        MediaMsg::ArtworkFetched { url, bytes } => {
+                            bridge_art_inflight.remove(&url);
+                            if let Some(b) = bytes {
+                                bridge_art_retry_after.remove(&url);
+                                next_bridge_art_id = next_bridge_art_id.wrapping_add(1).max(1_000_000);
+                                let id = next_bridge_art_id;
+                                if bridge_art_order.len() >= 24 {
+                                    let oldest = bridge_art_order.remove(0);
+                                    bridge_art_cache.remove(&oldest);
+                                }
+                                bridge_art_order.retain(|u| u != &url);
+                                bridge_art_order.push(url.clone());
+                                bridge_art_cache.insert(url, (id, b));
+                                had_smtc_event = true;
+                            } else {
+                                bridge_art_retry_after
+                                    .insert(url, Instant::now() + Duration::from_secs(4));
                             }
+                        }
+                        MediaMsg::Cmd(MediaCommand::SwitchSession(delta)) => {
+                            let bridge_snap = crate::browser_bridge::primary_snapshot();
+                            let web_browse = web_browsing_mode.load(Ordering::Relaxed);
+                            let (unified_now, _) = collect_unified_sources(
+                                &manager,
+                                bridge_snap.as_ref(),
+                                web_browse,
+                            );
+                            let count = unified_now.len();
+                            if count > 1 {
+                                let cur_key = pinned_unified.as_ref().or(active_unified.as_ref());
+                                let cur_idx = cur_key
+                                    .and_then(|k| unified_now.iter().position(|e| &e.key() == k))
+                                    .unwrap_or(0) as i32;
+                                let next_idx = (cur_idx + delta).rem_euclid(count as i32) as usize;
+                                let next_key = unified_now[next_idx].key();
+                                pinned_app_id = match &next_key {
+                                    UnifiedSourceKey::Smtc(id) => Some(id.clone()),
+                                    UnifiedSourceKey::BridgeTab(_, _) => None,
+                                };
+                                pinned_unified = Some(next_key);
+                            } else {
+                                pinned_unified = None;
+                                pinned_app_id = None;
+                            }
+                            smtc_anti_flap.reset();
+                            had_command = true;
+                            props_changed = true;
+                            had_smtc_event = true;
+                        }
+                        MediaMsg::Cmd(cmd) => {
+                            let target_bridge = pinned_unified
+                                .as_ref()
+                                .or(active_unified.as_ref())
+                                .and_then(|k| match k {
+                                    UnifiedSourceKey::BridgeTab(cid, tid) => Some((cid.clone(), *tid)),
+                                    UnifiedSourceKey::Smtc(_) => None,
+                                });
+                            if let Some((cid, tid)) = target_bridge {
+                                let _ = dispatch_bridge_tab_command(&cid, tid, &cmd);
+                                had_command = true;
+                                props_changed = true;
+                                had_smtc_event = true;
+                            } else if matches!(cmd, MediaCommand::ToggleLike) {
+                                let browser_like = active_app_id
+                                    .as_deref()
+                                    .is_some_and(is_browser_app_id)
+                                    && crate::browser_bridge::live_state()
+                                        .is_some_and(|st| st.can_like);
+                                if browser_like {
+                                    let _ = crate::browser_bridge::send_command("toggle_like");
+                                    had_smtc_event = true;
+                                } else {
+                                    let cid = spotify_client_id
+                                        .lock()
+                                        .map(|g| g.clone())
+                                        .unwrap_or_default();
+                                    if !cid.is_empty() && crate::spotify_auth::is_connected() {
+                                        let tk = cached_track_key.clone();
+                                        let cached_tid = cached_spotify_track_id.as_ref().and_then(|(k, id)| {
+                                            if k == &tk { Some(id.clone()) } else { None }
+                                        });
+                                        let cur_liked = spotify_liked_override.as_ref().and_then(|(k, l)| {
+                                            if k == &tk { Some(*l) } else { None }
+                                        });
+                                        let tx_done = tx_events.clone();
+                                        let _ = std::thread::Builder::new()
+                                            .name("spotify-like-toggle".to_string())
+                                            .stack_size(256 * 1024)
+                                            .spawn(move || {
+                                                let (tid, now_liked) =
+                                                    if let (Some(id), Some(cur)) = (cached_tid, cur_liked) {
+                                                        (id, cur)
+                                                    } else if let Some((id, cur)) =
+                                                        crate::spotify_auth::fetch_current_track_liked(&cid)
+                                                    {
+                                                        (id, cur)
+                                                    } else {
+                                                        return;
+                                                    };
+                                                let target = !now_liked;
+                                                let liked = if crate::spotify_auth::set_track_liked(
+                                                    &cid, &tid, target,
+                                                ) {
+                                                    target
+                                                } else {
+                                                    now_liked
+                                                };
+                                                let _ = tx_done.send(MediaMsg::SpotifyLikedResult {
+                                                    track_key: tk,
+                                                    track_id: tid,
+                                                    liked,
+                                                });
+                                            });
+                                    }
+                                    had_smtc_event = true;
+                                }
+                            } else {
+                                execute_command(
+                                    cmd,
+                                    &manager,
+                                    &mut pinned_app_id,
+                                    active_app_id.as_deref(),
+                                );
+                                had_command = true;
+                                props_changed = true;
+                                had_smtc_event = true;
+                            }
+                        }
+                        MediaMsg::PropsChanged => {
+                            props_changed = true;
+                            had_smtc_event = true;
+                        }
+                        MediaMsg::SmcEvent => {
+                            had_smtc_event = true;
+                        }
+                        MediaMsg::TriggerSpotifySync => {
+                            spotify_checked_key.clear();
+                            had_smtc_event = true;
+                        }
+                        MediaMsg::SpotifyLikedResult {
+                            track_key: tk,
+                            track_id,
+                            liked,
+                        } => {
+                            cached_spotify_track_id = Some((tk.clone(), track_id));
+                            spotify_liked_override = Some((tk, liked));
                             had_smtc_event = true;
                         }
                     }
-                    MediaMsg::Cmd(cmd) => {
-                        execute_command(cmd, mgr, pinned, active_id);
-                        had_command = true;
-                        props_changed = true;
-                        had_smtc_event = true;
-                    }
-                    MediaMsg::PropsChanged => {
-                        props_changed = true;
-                        had_smtc_event = true;
-                    }
-                    MediaMsg::SmcEvent => {
-                        had_smtc_event = true;
-                    }
-                    MediaMsg::TriggerSpotifySync => {
-                        checked_key.clear();
-                        had_smtc_event = true;
-                    }
-                    MediaMsg::SpotifyLikedResult {
-                        track_key: tk,
-                        track_id,
-                        liked,
-                    } => {
-                        *tid_cache = Some((tk.clone(), track_id));
-                        *liked_ov = Some((tk, liked));
-                        had_smtc_event = true;
-                    }
-                };
-
-                if let Some(msg) = pending_msg.take() {
-                    handle_msg(
-                        msg,
-                        &manager,
-                        &mut pinned_app_id,
-                        active_app_id.as_deref(),
-                        &cached_track_key,
-                        &mut spotify_liked_override,
-                        &mut cached_spotify_track_id,
-                        &mut spotify_checked_key,
-                    );
-                }
-                while let Ok(msg) = rx.try_recv() {
-                    handle_msg(
-                        msg,
-                        &manager,
-                        &mut pinned_app_id,
-                        active_app_id.as_deref(),
-                        &cached_track_key,
-                        &mut spotify_liked_override,
-                        &mut cached_spotify_track_id,
-                        &mut spotify_checked_key,
-                    );
                 }
                 if had_command {
                     std::thread::sleep(Duration::from_millis(45));
                 }
 
                 let mut next_info = MediaInfo::default();
-                let mut manager_failed = false;
                 let mut hold_previous_ui = false;
+                let bridge_snap = crate::browser_bridge::primary_snapshot();
+                let web_browse = web_browsing_mode.load(Ordering::Relaxed);
+                let (unified, manager_failed) =
+                    collect_unified_sources(&manager, bridge_snap.as_ref(), web_browse);
 
-                if let Some(ref mgr) = manager {
-                    // Drop any playing-music guard whose browser has closed completely
-                    if let Some(ref g) = playing_music_guard {
-                        if let Ok(live) = collect_real_sessions(mgr) {
-                            let still_open = live.iter().any(|s| {
-                                s.SourceAppUserModelId()
-                                    .map(|v| v == g.raw_app_id)
-                                    .unwrap_or(false)
-                            });
-                            if !still_open {
-                                playing_music_guard = None;
+                // Pre-fetch artwork for ALL visible bridge tabs in background so switching
+                // 1/N or failing over Chrome 1 -> Chrome 2 renders thumbnails instantaneously (0ms)!
+                {
+                    let now_pre = Instant::now();
+                    for entry in &unified {
+                        if let UnifiedEntry::Bridge { tab, .. } = entry {
+                            let art_url = tab.artwork_url.trim();
+                            if !art_url.is_empty()
+                                && !bridge_art_cache.contains_key(art_url)
+                                && !bridge_art_inflight.contains(art_url)
+                                && bridge_art_retry_after
+                                    .get(art_url)
+                                    .map(|until| now_pre >= *until)
+                                    .unwrap_or(true)
+                            {
+                                bridge_art_inflight.insert(art_url.to_string());
+                                let fetch_url = art_url.to_string();
+                                let tx_art = tx_events.clone();
+                                let _ = std::thread::Builder::new()
+                                    .name("media-art-fetch".to_string())
+                                    .stack_size(256 * 1024)
+                                    .spawn(move || {
+                                        let bytes = fetch_https_artwork(&fetch_url).or_else(|| {
+                                            if fetch_url.ends_with("/hqdefault.jpg") {
+                                                let fallback = fetch_url
+                                                    .replace("/hqdefault.jpg", "/mqdefault.jpg");
+                                                fetch_https_artwork(&fallback)
+                                            } else {
+                                                None
+                                            }
+                                        });
+                                        let _ = tx_art.send(MediaMsg::ArtworkFetched {
+                                            url: fetch_url,
+                                            bytes,
+                                        });
+                                    });
                             }
                         }
                     }
+                }
 
-                    let mut skip_feed_app: Option<String> = None;
-                    for _attempt in 0..2 {
-                        next_info = MediaInfo::default();
-                        hold_previous_ui = false;
-                        match pick_session(
-                            mgr,
-                            &mut pinned_app_id,
-                            active_app_id.as_deref(),
-                            skip_feed_app.as_deref(),
-                        ) {
-                            Ok((Some(session), idx, count)) => {
+                // Clear manual pin if the pinned tab/app has closed
+                if let Some(ref pin) = pinned_unified {
+                    if !unified.iter().any(|e| &e.key() == pin) {
+                        pinned_unified = None;
+                        pinned_app_id = None;
+                    }
+                }
+
+                let candidates: Vec<UnifiedCandidate> =
+                    unified.iter().map(UnifiedEntry::candidate).collect();
+                let chosen_idx = select_best_unified_idx(
+                    &candidates,
+                    pinned_unified.as_ref(),
+                    active_unified.as_ref(),
+                );
+
+                match chosen_idx {
+                    Some(idx) => {
+                        let count = unified.len();
+                        match &unified[idx] {
+                            UnifiedEntry::Bridge {
+                                client_id,
+                                browser,
+                                tab,
+                                updated_at,
+                            } => {
                                 session_lost_at = None;
-                                let raw_app_id = session
-                                    .SourceAppUserModelId()
-                                    .map(|s| s.to_string())
-                                    .unwrap_or_default();
+                                empty_title_since = None;
+                                watched_session = None;
+                                playing_music_guard = None;
+                                smtc_anti_flap.reset();
+                                thumb_tracker.reset();
+                                last_source_was_bridge = true;
+                                active_app_id = None;
+                                active_unified = Some(UnifiedSourceKey::BridgeTab(
+                                    client_id.clone(),
+                                    tab.tab_id,
+                                ));
+                                if let Ok(mut g) = active_bridge_tab.lock() {
+                                    *g = Some((client_id.clone(), tab.tab_id));
+                                }
+
+                                let now_inst = Instant::now();
+                                let app_label = pretty_bridge_source(&tab.source, browser);
+                                let rate = if tab.playback_rate > 0.1 && tab.playback_rate <= 4.0 {
+                                    tab.playback_rate
+                                } else {
+                                    1.0
+                                };
+                                let dur_secs = tab.duration_secs.max(0.0).round();
+                                let elapsed = updated_at
+                                    .map(|t| now_inst.saturating_duration_since(t).as_secs_f64())
+                                    .unwrap_or(0.0)
+                                    .min(15.0);
+                                let mut pos_secs = tab.position_secs.max(0.0);
+                                if tab.is_playing {
+                                    pos_secs += elapsed * rate;
+                                    if dur_secs > 0.0 {
+                                        pos_secs = pos_secs.min(dur_secs);
+                                    }
+                                }
+
+                                let track_key =
+                                    format!("{}|{}|{}", app_label, tab.title, tab.artist);
+                                if track_key != cached_track_key {
+                                    cached_track_key = track_key;
+                                    cached_artist = tab.artist.clone();
+                                    cached_album = tab.album.clone();
+                                    last_emitted_bridge_art_id = 0;
+                                }
+
+                                // Per-tab artwork lookup (already pre-fetched above for 0ms swaps!)
+                                let mut thumb_id: u64 = 0;
+                                let mut thumb_bytes: Option<Arc<Vec<u8>>> = None;
+                                let art_url = tab.artwork_url.trim();
+                                if !art_url.is_empty() {
+                                    if let Some((cached_id, cached_bytes)) =
+                                        bridge_art_cache.get(art_url)
+                                    {
+                                        thumb_id = *cached_id;
+                                        if *cached_id != last_emitted_bridge_art_id {
+                                            thumb_bytes = Some(cached_bytes.clone());
+                                            last_emitted_bridge_art_id = *cached_id;
+                                        }
+                                    }
+                                }
+
+                                next_info = MediaInfo {
+                                    has_session: true,
+                                    is_playing: tab.is_playing,
+                                    title: tab.title.clone(),
+                                    artist: tab.artist.clone(),
+                                    album: tab.album.clone(),
+                                    app_name: app_label.clone(),
+                                    raw_app_id: format!("bridge:{}:{}", browser, tab.source),
+                                    is_apple_music: false,
+                                    position_secs: (pos_secs * 100.0).round() / 100.0,
+                                    position_updated_at: Some(now_inst),
+                                    has_valid_position: dur_secs > 0.0 || pos_secs > 0.0,
+                                    duration_secs: dur_secs,
+                                    playback_rate: rate,
+                                    thumbnail_bytes: thumb_bytes,
+                                    thumbnail_id: thumb_id,
+                                    browser_tab_hint: Some(crate::notifications::BrowserTabHint {
+                                        hwnd: 0,
+                                        tab_index: None,
+                                        tab_title: format!("{} - {}", tab.title, app_label),
+                                        video_id: tab.video_id.clone(),
+                                        is_spotify_web: tab.source == "spotify",
+                                    }),
+                                    spotify_liked: tab.liked,
+                                    shuffle_active: tab.shuffle.unwrap_or(false),
+                                    repeat_mode: tab.repeat.unwrap_or(0),
+                                    can_shuffle: tab.can_shuffle,
+                                    can_repeat: tab.can_repeat,
+                                    can_like: tab.can_like,
+                                    session_index: idx,
+                                    session_count: count,
+                                };
+                            }
+                            UnifiedEntry::Smtc {
+                                app_id, session, ..
+                            } => {
+                                if let Ok(mut g) = active_bridge_tab.lock() {
+                                    *g = None;
+                                }
+                                let raw_app_id = app_id.clone();
+                                let session = session.clone();
                                 active_app_id = Some(raw_app_id.clone());
+                                active_unified = Some(UnifiedSourceKey::Smtc(raw_app_id.clone()));
+                                session_lost_at = None;
+                                last_emitted_bridge_art_id = 0;
+                                let switched_from_bridge = last_source_was_bridge;
+                                last_source_was_bridge = false;
+                                if switched_from_bridge {
+                                    thumb_tracker.reset();
+                                    cached_track_key.clear();
+                                    props_changed = true;
+                                }
+
+                                // Drop any playing-music guard whose browser has closed completely
+                                if let Some(ref g) = playing_music_guard {
+                                    if let Some(ref mgr) = manager {
+                                        if let Ok(live) = collect_real_sessions(mgr) {
+                                            let still_open = live.iter().any(|s| {
+                                                s.SourceAppUserModelId()
+                                                    .map(|v| v == g.raw_app_id)
+                                                    .unwrap_or(false)
+                                            });
+                                            if !still_open {
+                                                playing_music_guard = None;
+                                            }
+                                        }
+                                    }
+                                }
 
                                 // Subscribe to WinRT events for the active session (0 polling!)
-                                // Check BOTH app_id AND COM session object identity so a recreated
-                                // Chromium session never leaves `WatchedSession` attached to a dead COM handle!
                                 let need_rebind = watched_session
                                     .as_ref()
                                     .map(|w| w.app_id != raw_app_id || w.session != session)
@@ -1547,7 +2325,8 @@ fn spawn_media_thread(
                                         _ => 0,
                                     };
                                 }
-                                if next_info.is_apple_music {
+                                if next_info.app_name == "Apple Music" {
+                                    next_info.is_apple_music = true;
                                     next_info.can_shuffle = true;
                                     next_info.can_repeat = true;
                                     if let Some(am_ctrl) =
@@ -1580,7 +2359,6 @@ fn spawn_media_thread(
                                         .AlbumTitle()
                                         .map(|s| s.to_string())
                                         .unwrap_or_default();
-                                    // Apple Music Windows packs "Artist — Album" inside Artist and often leaves AlbumTitle empty!
                                     for dash in [" \u{2014} ", " \u{2013} "] {
                                         if let Some((art_part, alb_part)) =
                                             next_info.artist.split_once(dash)
@@ -1600,9 +2378,6 @@ fn spawn_media_thread(
                                     }
                                 }
 
-                                // Chrome/YouTube briefly creates a new SMTC session with empty title
-                                // while navigating between tracks — hold previous UI smoothly for up to 2.2s!
-                                // Skip grace when the user just clicked a command (e.g. SwitchSession) so switching is instant.
                                 if !had_command
                                     && next_info.title.trim().is_empty()
                                     && !cached_track_key.is_empty()
@@ -1618,6 +2393,22 @@ fn spawn_media_thread(
 
                                 if !hold_previous_ui {
                                     let now_inst = Instant::now();
+                                    let candidate_key = format!(
+                                        "{}|{}|{}",
+                                        next_info.app_name, next_info.title, next_info.artist
+                                    );
+                                    if smtc_anti_flap.should_hold_previous(
+                                        &candidate_key,
+                                        is_browser_app_id(&next_info.raw_app_id),
+                                        had_command,
+                                        now_inst,
+                                    ) {
+                                        hold_previous_ui = true;
+                                    }
+                                }
+
+                                if !hold_previous_ui {
+                                    let now_inst = Instant::now();
                                     let tl_opt = session.GetTimelineProperties().ok();
                                     let raw_dur_secs = tl_opt
                                         .as_ref()
@@ -1629,10 +2420,6 @@ fn spawn_media_thread(
                                         })
                                         .unwrap_or(0.0);
 
-                                    // Web Browsing Mode: check BEFORE mutating track/thumbnail state so
-                                    // scrolling past social/web videos keeps actively playing music AND
-                                    // its synced lyrics + album art running seamlessly with zero flicker!
-                                    let web_browse = web_browsing_mode.load(Ordering::Relaxed);
                                     let user_pinned_this = pinned_app_id.as_deref()
                                         == Some(next_info.raw_app_id.as_str());
                                     let has_playing_guard = playing_music_guard
@@ -1659,17 +2446,11 @@ fn spawn_media_thread(
                                         None
                                     };
 
-                                    // If user explicitly switched (`1/2 <-> 2/2`) to this session and
-                                    // there is no active music guard, NEVER blank out the Island or drop
-                                    // the `1/2` switcher — show the real session honestly!
                                     let suppress_feed_clip =
                                         is_feed_clip && (held_music.is_some() || !user_pinned_this);
 
                                     if suppress_feed_clip {
                                         if let Some((guard, est_pos)) = held_music {
-                                            // Hold the real playing music track & synced lyrics intact!
-                                            // Keep `cached_track_key` and `thumb_tracker` untouched so
-                                            // UI sees zero track change, zero art flicker, and zero lyric drop.
                                             next_info.app_name = guard.app_name;
                                             next_info.title = guard.title;
                                             next_info.artist = guard.artist;
@@ -1685,20 +2466,7 @@ fn spawn_media_thread(
                                             next_info.thumbnail_id = guard.thumbnail_id;
                                             next_info.thumbnail_bytes = None;
                                             next_info.browser_tab_hint = guard.tab_hint;
-                                        } else if count > 1 && skip_feed_app.is_none() {
-                                            // Another real SMTC session (e.g. Edge / Spotify) is open:
-                                            // fall back to it instead of wiping out the Island and hiding `1/2`!
-                                            if playing_music_guard
-                                                .as_ref()
-                                                .is_some_and(|g| g.raw_app_id == raw_app_id)
-                                            {
-                                                playing_music_guard = None;
-                                            }
-                                            skip_feed_app = Some(raw_app_id);
-                                            continue;
                                         } else {
-                                            // Only session open is a noisy feed clip with no music playing:
-                                            // keep Island calm.
                                             if playing_music_guard
                                                 .as_ref()
                                                 .is_some_and(|g| g.raw_app_id == raw_app_id)
@@ -1753,8 +2521,6 @@ fn spawn_media_thread(
                                                 ((raw_pos_ticks - start_ticks).max(0) as f64)
                                                     / 10_000_000.0;
 
-                                            // Guard 1: Right after switching tracks, Apple Music Windows can still report
-                                            // the PREVIOUS track's old Position/EndTime for ~300-800ms. Ignore stale data!
                                             let stale_prev_track = prev_track_tl_sig
                                                 .map(|(pp, pe)| {
                                                     pp == raw_pos_ticks
@@ -1766,7 +2532,6 @@ fn spawn_media_thread(
                                                 prev_track_tl_sig = None;
                                             }
 
-                                            // Compute elapsed since SMTC LastUpdatedTime (works even if EndTime == 0!)
                                             let mut live_extrapolated = false;
                                             if next_info.is_playing && last_upd_ticks > 0 {
                                                 let elapsed = (current_winrt_ticks()
@@ -1798,9 +2563,6 @@ fn spawn_media_thread(
                                             let playing_state_changed =
                                                 next_info.is_playing != prev_was_playing;
 
-                                            // Guard 2: Apps like Apple Music Windows often leave Position=0 (or last seek)
-                                            // with LastUpdatedTime=0 (or stale/local) without advancing between polls.
-                                            // Detect frozen timeline so we NEVER snap the UI progress/lyrics backwards!
                                             let timeline_frozen = next_info.is_playing
                                                 && !track_changed
                                                 && !playing_state_changed
@@ -1829,10 +2591,6 @@ fn spawn_media_thread(
                                             prev_was_playing = next_info.is_playing;
                                         }
 
-                                        // Hybrid Apple Music Windows timeline: Apple Music's WinRT SMTC
-                                        // often reports frozen/0:00 position & duration. Use cached Win32
-                                        // UI Automation (`CurrentTime`/`Duration`/`LCDScrubber`) when visible,
-                                        // falling back smoothly to a monotonic track clock when minimized.
                                         if next_info.app_name == "Apple Music"
                                             && !next_info.title.trim().is_empty()
                                         {
@@ -1893,9 +2651,6 @@ fn spawn_media_thread(
                                             }
                                         }
 
-                                        // Capture browser tab hint in ONE throttled UIA pass so
-                                        // clicking the source badge or double-clicking jumps straight
-                                        // back to the playing browser tab (including Apple Music Web).
                                         if next_info.app_name == "Apple Music" {
                                             cached_is_apple_music = true;
                                             cached_tab_hint = None;
@@ -1939,11 +2694,11 @@ fn spawn_media_thread(
                                         next_info.is_apple_music = cached_is_apple_music;
                                         next_info.browser_tab_hint = cached_tab_hint.clone();
 
-                                        // Re-check & hash thumbnail on track change, every MediaPropertiesChanged
-                                        // (Chromium Event 2 sends updated art under the SAME title/artist!), and
-                                        // during the 4.5s post-track-change retry window.
                                         let mut fresh_thumb: Option<Arc<Vec<u8>>> = None;
-                                        if thumb_tracker.should_read(track_changed, props_changed) {
+                                        if thumb_tracker.should_read(
+                                            track_changed || switched_from_bridge,
+                                            props_changed || thumb_tracker.current_id == 0,
+                                        ) {
                                             let bytes = media_props
                                                 .as_ref()
                                                 .and_then(read_thumbnail_from_props);
@@ -2023,10 +2778,6 @@ fn spawn_media_thread(
                                             }
                                         }
 
-                                        // Maintain the single-track PlayingMusicGuard ONLY for actively
-                                        // playing real browser music; only clear THIS browser's guard
-                                        // when THIS SAME browser pauses (never clear Chrome's guard just
-                                        // because the user clicked `1/2` to view Edge!).
                                         let is_real_browser_music = is_browser_app_id(
                                             &next_info.raw_app_id,
                                         ) && next_info.is_playing
@@ -2080,38 +2831,40 @@ fn spawn_media_thread(
                                     }
                                 }
                             }
-                            Ok((None, _, _)) => {
-                                watched_session = None;
-                                empty_title_since = None;
-                                // Grace period (2.2s): Chrome tears down the old SMTC session briefly while
-                                // navigating YouTube Video 1 -> Video 2. Hold previous track smoothly so
-                                // "Ready for Music" NEVER flashes between songs!
-                                if !cached_track_key.is_empty() {
-                                    let lost = *session_lost_at.get_or_insert_with(Instant::now);
-                                    if lost.elapsed() < Duration::from_millis(2200) {
-                                        hold_previous_ui = true;
-                                    }
-                                }
-                                if !hold_previous_ui {
-                                    session_lost_at = None;
-                                    active_app_id = None;
-                                    playing_music_guard = None;
-                                    cached_track_key.clear();
-                                    cached_artist.clear();
-                                    cached_album.clear();
-                                    cached_is_apple_music = false;
-                                    cached_tab_hint = None;
-                                    thumb_tracker.reset();
-                                    if let Some(yt) = detect_youtube_window_fallback() {
-                                        next_info = yt;
-                                    }
-                                }
-                            }
-                            Err(_) => {
-                                manager_failed = true;
+                        }
+                    }
+                    None => {
+                        watched_session = None;
+                        empty_title_since = None;
+                        if let Ok(mut g) = active_bridge_tab.lock() {
+                            *g = None;
+                        }
+                        if !cached_track_key.is_empty() && bridge_snap.is_none() {
+                            let lost = *session_lost_at.get_or_insert_with(Instant::now);
+                            if lost.elapsed() < Duration::from_millis(2200) {
+                                hold_previous_ui = true;
                             }
                         }
-                        break;
+                        if !hold_previous_ui {
+                            session_lost_at = None;
+                            active_app_id = None;
+                            active_unified = None;
+                            playing_music_guard = None;
+                            smtc_anti_flap.reset();
+                            cached_track_key.clear();
+                            cached_artist.clear();
+                            cached_album.clear();
+                            cached_is_apple_music = false;
+                            cached_tab_hint = None;
+                            last_emitted_bridge_art_id = 0;
+                            last_source_was_bridge = false;
+                            thumb_tracker.reset();
+                            if bridge_snap.is_none() {
+                                if let Some(yt) = detect_youtube_window_fallback() {
+                                    next_info = yt;
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -2212,6 +2965,8 @@ fn spawn_media_thread(
                     250
                 } else if playing && is_am_desktop {
                     450 // Fast cached UIA second-boundary tracking while Apple Music plays (<0.1% CPU)
+                } else if bridge_snap.is_some() {
+                    if playing { 1_500 } else { 3_000 }
                 } else if !mgr_events_ok {
                     if playing { 1500 } else { 4000 }
                 } else if playing {
@@ -2242,6 +2997,7 @@ pub fn start_media_service(
     let (tx, rx) = mpsc::channel();
     let web_browsing_mode = Arc::new(AtomicBool::new(initial_web_browsing_mode));
     let spotify_client_id = Arc::new(Mutex::new(String::new()));
+    let active_bridge_tab = Arc::new(Mutex::new(None));
     spawn_media_thread(
         hwnd_raw,
         msg_id,
@@ -2250,12 +3006,14 @@ pub fn start_media_service(
         rx,
         web_browsing_mode.clone(),
         spotify_client_id.clone(),
+        active_bridge_tab.clone(),
     );
     MediaController {
         latest,
         tx,
         web_browsing_mode,
         spotify_client_id,
+        active_bridge_tab,
     }
 }
 
@@ -2528,5 +3286,71 @@ mod tests {
         // Window minimized (UIA = None) + paused after 1.5s freezes at ~46.5s cleanly
         let (p4, _, _) = st.update(t0 + Duration::from_millis(3500), false, 1.0, None);
         assert!((p4 - (p_seek + 1.5)).abs() < 0.05);
+    }
+
+    #[test]
+    fn unified_selector_stays_sticky_on_youtube_tab_when_facebook_or_yt2_plays() {
+        let yt1 = UnifiedSourceKey::BridgeTab("chrome-p1".into(), 101);
+        let fb1 = UnifiedSourceKey::BridgeTab("chrome-p1".into(), 202);
+        let yt2 = UnifiedSourceKey::BridgeTab("chrome-p1".into(), 303);
+        let candidates = vec![
+            UnifiedCandidate {
+                key: yt1.clone(),
+                is_playing: true,
+                priority_tier: 1,
+                is_current: false,
+                last_played_ms: 1000,
+            },
+            UnifiedCandidate {
+                key: fb1.clone(),
+                is_playing: true,
+                priority_tier: 0,
+                is_current: true,
+                last_played_ms: 2000,
+            },
+            UnifiedCandidate {
+                key: yt2.clone(),
+                is_playing: true,
+                priority_tier: 1,
+                is_current: true,
+                last_played_ms: 3000,
+            },
+        ];
+
+        // YT 1 is active & playing -> stays sticky even though FB & YT 2 started later!
+        assert_eq!(select_best_unified_idx(&candidates, None, Some(&yt1)), Some(0));
+
+        // User manually clicks `1/3` to pin FB -> honors pin immediately!
+        assert_eq!(
+            select_best_unified_idx(&candidates, Some(&fb1), Some(&yt1)),
+            Some(1)
+        );
+
+        // Cold start (no active): prefers YT (tier 1) over FB (tier 0)
+        let cold = vec![candidates[1].clone(), candidates[0].clone()];
+        assert_eq!(select_best_unified_idx(&cold, None, None), Some(1));
+    }
+
+    #[test]
+    fn smtc_anti_flap_holds_steady_track_during_brief_browser_glitch() {
+        let mut af = BrowserSmtcAntiFlap::default();
+        let t0 = Instant::now();
+        assert!(!af.should_hold_previous("Chrome|Song A|Artist A", true, false, t0));
+        // 3s later, another tab briefly hijacks SMTC -> held for 900ms!
+        let t1 = t0 + Duration::from_secs(3);
+        assert!(af.should_hold_previous("Chrome|FB Clip|Page", true, false, t1));
+        assert!(af.should_hold_previous(
+            "Chrome|FB Clip|Page",
+            true,
+            false,
+            t1 + Duration::from_millis(400)
+        ));
+        // If SMTC stays on new track >= 900ms -> commits cleanly
+        assert!(!af.should_hold_previous(
+            "Chrome|FB Clip|Page",
+            true,
+            false,
+            t1 + Duration::from_millis(950)
+        ));
     }
 }

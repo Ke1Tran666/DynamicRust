@@ -515,6 +515,7 @@ impl CoreRuntime {
                         self.ui.media.browser_tab_hint.clone(),
                     );
                 }
+                UiEffect::CloseMediaTab => {}
                 UiEffect::OpenFilePath(path) => {
                     system::open_file_path(&path);
                 }
@@ -568,6 +569,7 @@ impl CoreRuntime {
                 | UiEffect::VpnRefresh
                 | UiEffect::VpnConnectAuto
                 | UiEffect::VpnConnectServer(_)
+                | UiEffect::VpnCheckSteam
                 | UiEffect::VpnDisconnect => {}
             }
         }

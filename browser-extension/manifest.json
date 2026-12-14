@@ -1,19 +1,20 @@
 {
   "manifest_version": 3,
   "name": "Rustamic Media Bridge",
-  "version": "1.1.0",
-  "description": "Sync & control Shuffle, Repeat, Like, and Web Browsing Mode YouTube AdBlock from Rustamic.",
+  "version": "1.2.0",
+  "description": "Multi-tab media isolation (YouTube, YT Music, Facebook, Spotify Web, SoundCloud) and YouTube AdBlock for Rustamic.",
   "permissions": [
     "tabs",
+    "scripting",
     "alarms",
     "storage"
   ],
   "host_permissions": [
     "http://127.0.0.1:27184/*",
-    "*://www.youtube.com/*",
-    "*://music.youtube.com/*",
+    "*://*.youtube.com/*",
     "*://soundcloud.com/*",
-    "*://open.spotify.com/*"
+    "*://open.spotify.com/*",
+    "*://*.facebook.com/*"
   ],
   "background": {
     "service_worker": "service-worker.js"
@@ -48,10 +49,10 @@
     },
     {
       "matches": [
-        "*://www.youtube.com/*",
-        "*://music.youtube.com/*",
+        "*://*.youtube.com/*",
         "*://soundcloud.com/*",
-        "*://open.spotify.com/*"
+        "*://open.spotify.com/*",
+        "*://*.facebook.com/*"
       ],
       "js": [
         "content.js"

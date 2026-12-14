@@ -30,6 +30,19 @@ pub enum VpnStatus {
     Error,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SteamCheckStatus {
+    #[default]
+    Unknown,
+    Checking,
+    /// Both Steam Store (`store.steampowered.com`) and Workshop (`steamcommunity.com/workshop/`) are reachable.
+    Ready,
+    /// Store is reachable, but Workshop (`steamcommunity.com`) is still blocked on this IP.
+    PartialStore,
+    /// Neither Store nor Workshop could be reached on this IP.
+    Blocked,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct VpnSnapshot {
     pub status: VpnStatus,
@@ -39,6 +52,7 @@ pub struct VpnSnapshot {
     pub public_ip: String,
     pub public_country: String,
     pub status_detail: String,
+    pub steam_status: SteamCheckStatus,
     pub loading_servers: bool,
     pub servers: Vec<VpnServer>,
     /// `(country_code, country_name, server_count)` sorted by best relay score.
@@ -50,6 +64,7 @@ pub enum VpnCommand {
     Refresh,
     ConnectAuto,
     ConnectServer(VpnServer),
+    CheckSteam,
     Disconnect,
 }
 
@@ -157,19 +172,141 @@ pub fn parse_vpngate_csv(raw: &str) -> VpnDirectory {
     (filtered, country_list)
 }
 
-/// Picks up to `limit` fastest low-latency candidates across all countries for standalone Auto mode.
+/// Countries excluded from AUTO selection because Steam Store / Workshop is frequently
+/// ISP-blocked or geo-restricted there (users can still select them manually if desired).
+fn is_auto_excluded_country(cc: &str) -> bool {
+    matches!(cc, "VN" | "CN" | "RU" | "BY" | "IR" | "KP" | "TM")
+}
+
+/// Low-latency, Steam-friendly hubs preferred for Vietnam & SEA users in AUTO mode.
+fn steam_friendly_region_bonus(cc: &str) -> u64 {
+    match cc {
+        "SG" => 4_500,
+        "JP" => 4_000,
+        "KR" => 3_200,
+        "TW" | "HK" => 3_000,
+        "TH" | "MY" => 2_200,
+        "US" | "AU" => 1_200,
+        _ => 0,
+    }
+}
+
+/// Picks up to `limit` fastest low-latency Steam-friendly candidates for standalone Auto mode,
+/// automatically excluding censored/Steam-blocked regions (VN/CN/RU/etc.).
 pub fn rank_auto_candidates(servers: &[VpnServer], limit: usize) -> Vec<VpnServer> {
-    let mut list = servers.to_vec();
+    let mut list: Vec<VpnServer> = servers
+        .iter()
+        .filter(|s| !is_auto_excluded_country(&s.country_code))
+        .cloned()
+        .collect();
+    if list.is_empty() {
+        list = servers.to_vec();
+    }
     list.sort_by(|a, b| {
         let a_good_ping = a.ping_ms.clamp(1, 999) as u64;
         let b_good_ping = b.ping_ms.clamp(1, 999) as u64;
-        // Prefer high speed & low latency relays
-        let a_rank = (a.speed_mbps as u64 * 1000) / a_good_ping + (a.score / 5000);
-        let b_rank = (b.speed_mbps as u64 * 1000) / b_good_ping + (b.score / 5000);
+        let a_sstp_bonus = if a.hostname.is_empty() { 0 } else { 1_500 };
+        let b_sstp_bonus = if b.hostname.is_empty() { 0 } else { 1_500 };
+        let a_rank = (a.speed_mbps as u64 * 1000) / a_good_ping
+            + (a.score / 5000)
+            + steam_friendly_region_bonus(&a.country_code)
+            + a_sstp_bonus;
+        let b_rank = (b.speed_mbps as u64 * 1000) / b_good_ping
+            + (b.score / 5000)
+            + steam_friendly_region_bonus(&b.country_code)
+            + b_sstp_bonus;
         b_rank.cmp(&a_rank).then_with(|| a.ping_ms.cmp(&b.ping_ms))
     });
     list.truncate(limit);
     list
+}
+
+/// Patches a Windows RAS phonebook (`rasphone.pbk`) section `[profile_name]` in-place so the
+/// VPN forces full-tunnel routing (`IpPrioritizeRemote=1`, `DisableClassBasedDefaultRoute=1`),
+/// highest routing/DNS metric (`IpInterfaceMetric=1` to beat ISP DNS in Windows SMHNR),
+/// static clean public DNS (`1.1.1.1` / `8.8.8.8` + IPv6 Cloudflare/Google DNS), and disables
+/// LAN file-sharing over public relays — requiring ZERO Administrator/UAC elevation!
+pub fn patch_rasphone_pbk_content(content: &str, profile_name: &str) -> String {
+    const OVERRIDES: &[(&str, &str)] = &[
+        ("IpPrioritizeRemote", "1"),
+        ("IpInterfaceMetric", "1"),
+        ("IpNameAssign", "2"),
+        ("IpDnsAddress", "1.1.1.1"),
+        ("IpDns2Address", "8.8.8.8"),
+        ("IpDnsFlags", "0"),
+        ("IpDnsSuffix", ""),
+        ("Ipv6PrioritizeRemote", "1"),
+        ("Ipv6InterfaceMetric", "1"),
+        ("Ipv6NameAssign", "2"),
+        ("Ipv6DnsAddress", "2606:4700:4700::1111"),
+        ("Ipv6Dns2Address", "2001:4860:4860::8888"),
+        ("DisableClassBasedDefaultRoute", "1"),
+        ("ShareMsFilePrint", "0"),
+        ("BindMsNetClient", "0"),
+    ];
+
+    let target_header = format!("[{profile_name}]");
+    let use_crlf = content.contains("\r\n");
+    let eol = if use_crlf { "\r\n" } else { "\n" };
+
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut in_target = false;
+    let mut seen = [false; 15];
+
+    let flush_missing = |out: &mut Vec<String>, seen_flags: &mut [bool; 15]| {
+        for (i, (k, v)) in OVERRIDES.iter().enumerate() {
+            if !seen_flags[i] {
+                out.push(format!("{k}={v}"));
+                seen_flags[i] = true;
+            }
+        }
+    };
+
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim().trim_start_matches('\u{FEFF}');
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if in_target {
+                flush_missing(&mut out_lines, &mut seen);
+            }
+            in_target = trimmed.eq_ignore_ascii_case(&target_header);
+            if in_target {
+                seen = [false; 15];
+            }
+            out_lines.push(raw_line.to_string());
+            continue;
+        }
+
+        if in_target {
+            // Insert any missing keys right before sub-blocks like NETCOMPONENTS= / MEDIA=
+            if trimmed.starts_with("NETCOMPONENTS=") || trimmed.starts_with("MEDIA=") {
+                flush_missing(&mut out_lines, &mut seen);
+                out_lines.push(raw_line.to_string());
+                continue;
+            }
+            if let Some((key, _)) = raw_line.split_once('=') {
+                let k_trim = key.trim();
+                if let Some(pos) = OVERRIDES
+                    .iter()
+                    .position(|(ok, _)| ok.eq_ignore_ascii_case(k_trim))
+                {
+                    seen[pos] = true;
+                    out_lines.push(format!("{}={}", OVERRIDES[pos].0, OVERRIDES[pos].1));
+                    continue;
+                }
+            }
+        }
+        out_lines.push(raw_line.to_string());
+    }
+
+    if in_target {
+        flush_missing(&mut out_lines, &mut seen);
+    }
+
+    let mut joined = out_lines.join(eol);
+    if content.ends_with('\n') {
+        joined.push_str(eol);
+    }
+    joined
 }
 
 fn is_valid_ipv4(ip: &str) -> bool {
@@ -197,8 +334,8 @@ mod platform {
         WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
         WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
         WinHttpSendRequest, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-        WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_QUERY_FLAG_NUMBER,
-        WINHTTP_QUERY_STATUS_CODE,
+        WINHTTP_FLAG_REFRESH, WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS,
+        WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
     };
     use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
@@ -351,6 +488,106 @@ mod platform {
         }
     }
 
+    /// Fast HTTPS reachability check used to verify Steam Store (`store.steampowered.com`)
+    /// and Steam Workshop (`steamcommunity.com/workshop/`) through the live VPN tunnel.
+    fn probe_https_reachable(host: &str, path: &str, timeout_ms: i32) -> bool {
+        unsafe {
+            let sess = WinHttpOpen(
+                w!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) RustamicVPN/1.8"),
+                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                0,
+            );
+            if sess.is_null() {
+                return false;
+            }
+            let _ = WinHttpSetTimeouts(sess, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
+            let wide_host = to_wide(host);
+            let conn = WinHttpConnect(sess, PCWSTR(wide_host.as_ptr()), 443, 0);
+            if conn.is_null() {
+                let _ = WinHttpCloseHandle(sess);
+                return false;
+            }
+            let wide_path = to_wide(path);
+            let req = WinHttpOpenRequest(
+                conn,
+                w!("HEAD"),
+                PCWSTR(wide_path.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                std::ptr::null(),
+                WINHTTP_FLAG_SECURE | WINHTTP_FLAG_REFRESH,
+            );
+            if req.is_null() {
+                let _ = WinHttpCloseHandle(conn);
+                let _ = WinHttpCloseHandle(sess);
+                return false;
+            }
+            let ok = WinHttpSendRequest(req, None, None, 0, 0, 0).is_ok()
+                && WinHttpReceiveResponse(req, std::ptr::null_mut()).is_ok();
+            let mut status: u32 = 0;
+            let mut status_len: u32 = std::mem::size_of::<u32>() as u32;
+            if ok {
+                let _ = WinHttpQueryHeaders(
+                    req,
+                    WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                    PCWSTR::null(),
+                    Some(&mut status as *mut u32 as *mut _),
+                    &mut status_len,
+                    std::ptr::null_mut(),
+                );
+            }
+            let _ = WinHttpCloseHandle(req);
+            let _ = WinHttpCloseHandle(conn);
+            let _ = WinHttpCloseHandle(sess);
+            ok && (200..400).contains(&status)
+        }
+    }
+
+    /// Concurrently verifies BOTH Steam Store homepage and Steam Workshop through the active tunnel.
+    fn probe_steam_access() -> SteamCheckStatus {
+        let store_h = std::thread::spawn(|| {
+            probe_https_reachable("store.steampowered.com", "/", 3200)
+                || {
+                    std::thread::sleep(std::time::Duration::from_millis(350));
+                    probe_https_reachable("store.steampowered.com", "/", 3200)
+                }
+        });
+        let workshop_h = std::thread::spawn(|| {
+            probe_https_reachable("steamcommunity.com", "/workshop/", 3200)
+                || {
+                    std::thread::sleep(std::time::Duration::from_millis(350));
+                    probe_https_reachable("steamcommunity.com", "/workshop/", 3200)
+                }
+        });
+        let store_ok = store_h.join().unwrap_or(false);
+        let workshop_ok = workshop_h.join().unwrap_or(false);
+        match (store_ok, workshop_ok) {
+            (true, true) => SteamCheckStatus::Ready,
+            (true, false) => SteamCheckStatus::PartialStore,
+            _ => SteamCheckStatus::Blocked,
+        }
+    }
+
+    fn patch_user_rasphone_pbk() {
+        let Ok(appdata) = std::env::var("APPDATA") else {
+            return;
+        };
+        let pbk_path = std::path::PathBuf::from(appdata)
+            .join("Microsoft")
+            .join("Network")
+            .join("Connections")
+            .join("Pbk")
+            .join("rasphone.pbk");
+        if let Ok(raw) = std::fs::read_to_string(&pbk_path) {
+            let patched = patch_rasphone_pbk_content(&raw, VPN_PROFILE_NAME);
+            if patched != raw {
+                let _ = std::fs::write(&pbk_path, patched);
+            }
+        }
+    }
+
     fn run_hidden(program: &str, args: &[&str]) -> Result<(bool, String), String> {
         let out = Command::new(program)
             .args(args)
@@ -458,8 +695,18 @@ mod platform {
             return Err(format!("Profile setup failed: {}", short_err(&out_cfg)));
         }
 
+        // Enforce full-tunnel default gateway (IpPrioritizeRemote=1 -> SplitTunneling=False),
+        // highest interface metric (1), and clean Cloudflare/Google DNS (1.1.1.1 / 8.8.8.8)
+        // directly in user rasphone.pbk without requiring Admin/UAC elevation!
+        // (Passing -SplitTunneling:$false to Add-VpnConnection fails with WIN32 5 Access Denied
+        // when non-elevated, whereas patching rasphone.pbk works cleanly for all system apps.)
+        patch_user_rasphone_pbk();
+
         let (ok_dial, out_dial) = run_hidden("rasdial.exe", &[VPN_PROFILE_NAME, "vpn", "vpn"])?;
         if ok_dial {
+            // Brief settle for Windows route table (0.0.0.0/0 metric 1) + Dnscache binding
+            std::thread::sleep(std::time::Duration::from_millis(750));
+            let _ = run_hidden("ipconfig.exe", &["/flushdns"]);
             Ok(())
         } else {
             Err(short_err(&out_dial))
@@ -553,12 +800,16 @@ mod platform {
                                 snap.status = VpnStatus::Disconnected;
                                 snap.active_server = None;
                                 snap.active_protocol.clear();
+                                snap.steam_status = SteamCheckStatus::Unknown;
                             }
 
                             let (ip, cc) = fetch_public_ip();
                             if !ip.is_empty() {
                                 snap.public_ip = ip;
                                 snap.public_country = cc;
+                            }
+                            if snap.status == VpnStatus::Connected {
+                                snap.steam_status = probe_steam_access();
                             }
 
                             match fetch_vpngate_servers() {
@@ -579,6 +830,7 @@ mod platform {
                             if snap.servers.is_empty() {
                                 snap.status = VpnStatus::Connecting;
                                 snap.active_mode_auto = true;
+                                snap.steam_status = SteamCheckStatus::Unknown;
                                 snap.status_detail = "Loading servers...".to_string();
                                 publish(&latest_bg, hwnd_raw, msg_id, &snap);
                                 if let Ok((servers, countries)) = fetch_vpngate_servers() {
@@ -587,7 +839,7 @@ mod platform {
                                 }
                             }
 
-                            let candidates = rank_auto_candidates(&snap.servers, 10);
+                            let candidates = rank_auto_candidates(&snap.servers, 16);
                             if candidates.is_empty() {
                                 snap.status = VpnStatus::Error;
                                 snap.status_detail = "No VPN servers available".to_string();
@@ -597,7 +849,8 @@ mod platform {
 
                             snap.status = VpnStatus::Connecting;
                             snap.active_mode_auto = true;
-                            snap.status_detail = "Finding fastest route...".to_string();
+                            snap.steam_status = SteamCheckStatus::Checking;
+                            snap.status_detail = "Finding fastest Steam-ready route...".to_string();
                             publish(&latest_bg, hwnd_raw, msg_id, &snap);
 
                             disconnect_ras();
@@ -621,9 +874,10 @@ mod platform {
                                 .collect();
                             probed.sort_by_key(|(_, ok)| !*ok);
 
-                            let mut connected: Option<(VpnServer, &'static str)> = None;
+                            let mut connected: Option<(VpnServer, &'static str, SteamCheckStatus)> =
+                                None;
                             let mut last_err = String::new();
-                            for (srv, sstp_ok) in probed.into_iter().take(4) {
+                            for (srv, sstp_ok) in probed.into_iter().take(6) {
                                 snap.active_server = Some(srv.clone());
                                 snap.status_detail =
                                     format!("Auto · {} ({})...", srv.country_code, srv.ip);
@@ -641,8 +895,23 @@ mod platform {
                                 };
                                 match res {
                                     Ok(proto) => {
-                                        connected = Some((srv, proto));
-                                        break;
+                                        snap.status_detail = format!(
+                                            "Verifying Steam Store & Workshop ({})...",
+                                            srv.country_code
+                                        );
+                                        publish(&latest_bg, hwnd_raw, msg_id, &snap);
+                                        let steam = probe_steam_access();
+                                        if steam == SteamCheckStatus::Ready {
+                                            connected = Some((srv, proto, steam));
+                                            break;
+                                        }
+                                        // Relay connected via RAS but failed Steam/Workshop check —
+                                        // drop it and automatically try the next clean relay!
+                                        last_err = format!(
+                                            "{} ({}) blocked Steam — trying next",
+                                            srv.country_code, srv.ip
+                                        );
+                                        disconnect_ras();
                                     }
                                     Err(e) => {
                                         last_err = e;
@@ -650,11 +919,12 @@ mod platform {
                                 }
                             }
 
-                            if let Some((srv, proto)) = connected {
+                            if let Some((srv, proto, steam)) = connected {
                                 snap.status = VpnStatus::Connected;
                                 snap.active_mode_auto = true;
                                 snap.active_server = Some(srv.clone());
                                 snap.active_protocol = proto.to_string();
+                                snap.steam_status = steam;
                                 snap.status_detail.clear();
                                 let (ip, cc) = fetch_public_ip();
                                 if !ip.is_empty() {
@@ -668,8 +938,9 @@ mod platform {
                                 snap.status = VpnStatus::Error;
                                 snap.active_server = None;
                                 snap.active_protocol.clear();
+                                snap.steam_status = SteamCheckStatus::Blocked;
                                 snap.status_detail = if last_err.is_empty() {
-                                    "All auto relays busy — pick a country".to_string()
+                                    "All auto relays busy — pick JP/SG/US".to_string()
                                 } else {
                                     last_err
                                 };
@@ -680,6 +951,7 @@ mod platform {
                             snap.status = VpnStatus::Connecting;
                             snap.active_mode_auto = false;
                             snap.active_server = Some(srv.clone());
+                            snap.steam_status = SteamCheckStatus::Checking;
                             snap.status_detail = format!("{} · {}...", srv.country_code, srv.ip);
                             publish(&latest_bg, hwnd_raw, msg_id, &snap);
 
@@ -691,6 +963,12 @@ mod platform {
                                     snap.active_mode_auto = false;
                                     snap.active_server = Some(srv.clone());
                                     snap.active_protocol = proto.to_string();
+                                    snap.status_detail =
+                                        "Verifying Steam Store & Workshop...".to_string();
+                                    publish(&latest_bg, hwnd_raw, msg_id, &snap);
+
+                                    let steam = probe_steam_access();
+                                    snap.steam_status = steam;
                                     snap.status_detail.clear();
                                     let (ip, cc) = fetch_public_ip();
                                     if !ip.is_empty() {
@@ -704,9 +982,16 @@ mod platform {
                                 Err(e) => {
                                     snap.status = VpnStatus::Error;
                                     snap.active_protocol.clear();
+                                    snap.steam_status = SteamCheckStatus::Unknown;
                                     snap.status_detail = e;
                                 }
                             }
+                            publish(&latest_bg, hwnd_raw, msg_id, &snap);
+                        }
+                        VpnCommand::CheckSteam => {
+                            snap.steam_status = SteamCheckStatus::Checking;
+                            publish(&latest_bg, hwnd_raw, msg_id, &snap);
+                            snap.steam_status = probe_steam_access();
                             publish(&latest_bg, hwnd_raw, msg_id, &snap);
                         }
                         VpnCommand::Disconnect => {
@@ -717,6 +1002,7 @@ mod platform {
                             disconnect_ras();
                             snap.active_server = None;
                             snap.active_protocol.clear();
+                            snap.steam_status = SteamCheckStatus::Unknown;
                             snap.status = VpnStatus::Disconnected;
                             let (ip, cc) = fetch_public_ip();
                             if !ip.is_empty() {
@@ -764,6 +1050,70 @@ badhost,not-an-ip,9999999,10,999000000,Invalid,XX,1,1,1,1,2weeks,op,,
 
         let auto_top = rank_auto_candidates(&servers, 2);
         assert_eq!(auto_top.len(), 2);
-        assert_eq!(auto_top[0].ip, "219.100.37.141"); // 145Mbps / 32ms beats 210Mbps / 60ms!
+        assert_eq!(auto_top[0].ip, "219.100.37.141"); // JP 145Mbps / 32ms beats US 210Mbps / 60ms!
+    }
+
+    #[test]
+    fn auto_ranking_excludes_steam_blocked_countries_and_prefers_sg_jp() {
+        let servers = vec![
+            VpnServer {
+                hostname: "vpn-vn".into(),
+                ip: "14.160.1.1".into(),
+                country_code: "VN".into(),
+                country_name: "Vietnam".into(),
+                ping_ms: 8,
+                speed_mbps: 500,
+                score: 9_000_000,
+                ovpn_b64: String::new(),
+            },
+            VpnServer {
+                hostname: "vpn-sg".into(),
+                ip: "103.10.1.1".into(),
+                country_code: "SG".into(),
+                country_name: "Singapore".into(),
+                ping_ms: 35,
+                speed_mbps: 120,
+                score: 800_000,
+                ovpn_b64: String::new(),
+            },
+            VpnServer {
+                hostname: "vpn-de".into(),
+                ip: "195.10.1.1".into(),
+                country_code: "DE".into(),
+                country_name: "Germany".into(),
+                ping_ms: 190,
+                speed_mbps: 120,
+                score: 800_000,
+                ovpn_b64: String::new(),
+            },
+        ];
+        let ranked = rank_auto_candidates(&servers, 5);
+        assert!(ranked.iter().all(|s| s.country_code != "VN"));
+        assert_eq!(ranked[0].country_code, "SG");
+    }
+
+    #[test]
+    fn patches_rasphone_pbk_for_full_tunnel_and_clean_dns() {
+        let sample = "[OtherVPN]\r\nIpPrioritizeRemote=0\r\nIpDnsAddress=0.0.0.0\r\n\r\n\
+[RustamicVPN]\r\nType=2\r\nIpPrioritizeRemote=0\r\nIpInterfaceMetric=0\r\nIpNameAssign=1\r\n\
+IpDnsAddress=0.0.0.0\r\nIpDns2Address=0.0.0.0\r\nIpv6PrioritizeRemote=0\r\n\
+Ipv6InterfaceMetric=0\r\nIpv6NameAssign=1\r\nIpv6DnsAddress=::\r\nIpv6Dns2Address=::\r\n\
+DisableClassBasedDefaultRoute=0\r\nShareMsFilePrint=1\r\nBindMsNetClient=1\r\n\
+NETCOMPONENTS=\r\nms_msclient=1\r\n";
+
+        let patched = patch_rasphone_pbk_content(sample, "RustamicVPN");
+        // Other VPN entry must stay completely untouched!
+        assert!(patched.contains("[OtherVPN]\r\nIpPrioritizeRemote=0\r\nIpDnsAddress=0.0.0.0"));
+        // RustamicVPN entry must enforce full tunnel + metric 1 + Cloudflare/Google DNS!
+        assert!(patched.contains("[RustamicVPN]\r\nType=2\r\nIpPrioritizeRemote=1\r\n"));
+        assert!(patched.contains("IpInterfaceMetric=1\r\n"));
+        assert!(patched.contains("IpNameAssign=2\r\n"));
+        assert!(patched.contains("IpDnsAddress=1.1.1.1\r\n"));
+        assert!(patched.contains("IpDns2Address=8.8.8.8\r\n"));
+        assert!(patched.contains("Ipv6PrioritizeRemote=1\r\n"));
+        assert!(patched.contains("Ipv6DnsAddress=2606:4700:4700::1111\r\n"));
+        assert!(patched.contains("DisableClassBasedDefaultRoute=1\r\n"));
+        assert!(patched.contains("ShareMsFilePrint=0\r\n"));
+        assert!(patched.contains("BindMsNetClient=0\r\n"));
     }
 }

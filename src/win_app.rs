@@ -51,14 +51,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsWindow, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, MsgWaitForMultipleObjectsEx,
     PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
     SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos,
-    ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, EVENT_OBJECT_SHOW,
-    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MENUPOPUPEND, GWLP_HWNDPARENT, GWL_EXSTYLE, GW_HWNDPREV,
+    ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, EVENT_OBJECT_CREATE,
+    EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW,
+    EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MENUPOPUPEND, GWLP_HWNDPARENT,
+    GWL_EXSTYLE, GW_HWNDPREV,
     HWND_TOPMOST, IDC_ARROW, MSG, MWMO_INPUTAVAILABLE, OBJID_WINDOW, PBT_APMPOWERSTATUSCHANGE,
     PM_REMOVE, QS_ALLINPUT, SM_CXSCREEN,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING,
     SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_COMMAND,
-    WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_INPUT,
+    WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_ENDSESSION,
+    WM_INPUT,
     WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER,
     WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
@@ -1164,8 +1167,19 @@ unsafe extern "system" fn win_event_proc(
     _event_thread: u32,
     _event_time: u32,
 ) {
-    if event == EVENT_OBJECT_SHOW {
-        if id_object == OBJID_WINDOW.0 && id_child == 0 && !hwnd.is_invalid() {
+    if matches!(
+        event,
+        EVENT_OBJECT_CREATE
+            | EVENT_OBJECT_SHOW
+            | EVENT_OBJECT_LOCATIONCHANGE
+            | EVENT_OBJECT_NAMECHANGE
+            | EVENT_OBJECT_UNCLOAKED
+    ) {
+        if id_object == OBJID_WINDOW.0
+            && id_child == 0
+            && !hwnd.is_invalid()
+            && notifications::should_intercept_native_toasts()
+        {
             with_ctx(|ctx| {
                 notifications::try_intercept_native_toast_hwnd(hwnd, &ctx.notif_ctrl);
             });
@@ -1248,6 +1262,10 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 if prev_notif != ctx.ui.config.show_notifications
                     || prev_hide_native != ctx.ui.config.hide_native_notifications
                 {
+                    notifications::sync_native_intercept_active(
+                        ctx.ui.config.show_notifications,
+                        ctx.ui.config.hide_native_notifications,
+                    );
                     let _ = ctx.notif_ctrl.wake_tx.send(NotifWake::ConfigChanged);
                 }
                 ctx.media_ctrl
@@ -1372,7 +1390,7 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 ctx.notif_ctrl.remove_system_notification(uid);
             }
             UiEffect::ActivateMediaSource => {
-                if ctx.ui.media.has_session {
+                if ctx.ui.media.has_session && !ctx.media_ctrl.try_focus_active_bridge_tab() {
                     notifications::activate_media_target(
                         &ctx.ui.media.raw_app_id,
                         &ctx.ui.media.app_name,
@@ -1382,6 +1400,11 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                         ctx.ui.media.is_playing,
                         ctx.ui.media.browser_tab_hint.clone(),
                     );
+                }
+            }
+            UiEffect::CloseMediaTab => {
+                if ctx.ui.media.has_session {
+                    let _ = ctx.media_ctrl.try_close_active_bridge_tab();
                 }
             }
             UiEffect::OpenFilePath(path) => {
@@ -1416,6 +1439,10 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 ctx.notif_ctrl
                     .hide_native_flag
                     .store(ctx.ui.config.hide_native_notifications, Ordering::Relaxed);
+                notifications::sync_native_intercept_active(
+                    ctx.ui.config.show_notifications,
+                    ctx.ui.config.hide_native_notifications,
+                );
                 let _ = ctx.notif_ctrl.wake_tx.send(NotifWake::ConfigChanged);
                 ctx.media_ctrl
                     .set_web_browsing_mode(ctx.ui.config.web_browsing_mode);
@@ -1521,6 +1548,9 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
             }
             UiEffect::VpnConnectServer(srv) => {
                 ctx.vpn_ctrl.send(VpnCommand::ConnectServer(srv));
+            }
+            UiEffect::VpnCheckSteam => {
+                ctx.vpn_ctrl.send(VpnCommand::CheckSteam);
             }
             UiEffect::VpnDisconnect => {
                 ctx.vpn_ctrl.send(VpnCommand::Disconnect);
@@ -1742,15 +1772,17 @@ unsafe extern "system" fn wnd_proc(
                                 ctx.last_capsule_click.map(|(_, _, c)| c).unwrap_or(false);
                             ctx.last_capsule_click = None;
                             if ctx.ui.media.has_session && !ctx.ui.show_studio() {
-                                notifications::activate_media_target(
-                                    &ctx.ui.media.raw_app_id,
-                                    &ctx.ui.media.app_name,
-                                    &ctx.ui.media.title,
-                                    &ctx.ui.media.artist,
-                                    &ctx.ui.media.album,
-                                    ctx.ui.media.is_playing,
-                                    ctx.ui.media.browser_tab_hint.clone(),
-                                );
+                                if !ctx.media_ctrl.try_focus_active_bridge_tab() {
+                                    notifications::activate_media_target(
+                                        &ctx.ui.media.raw_app_id,
+                                        &ctx.ui.media.app_name,
+                                        &ctx.ui.media.title,
+                                        &ctx.ui.media.artist,
+                                        &ctx.ui.media.album,
+                                        ctx.ui.media.is_playing,
+                                        ctx.ui.media.browser_tab_hint.clone(),
+                                    );
+                                }
                                 if was_collapsed
                                     && !ctx.ui.config.hover_to_open
                                     && !ctx.ui.config.keep_expanded
@@ -2248,7 +2280,14 @@ unsafe extern "system" fn wnd_proc(
             });
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
+        WM_ENDSESSION => {
+            if wparam.0 != 0 {
+                notifications::shutdown_native_toast_suppression();
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_DESTROY => {
+            notifications::shutdown_native_toast_suppression();
             set_window_owner(hwnd, HWND::default());
             PostQuitMessage(0);
             LRESULT(0)
@@ -2405,10 +2444,43 @@ pub fn run() {
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
         )
     };
+    let toast_create_hook = unsafe {
+        SetWinEventHook(
+            EVENT_OBJECT_CREATE,
+            EVENT_OBJECT_CREATE,
+            None,
+            Some(win_event_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+    };
     let toast_show_hook = unsafe {
         SetWinEventHook(
             EVENT_OBJECT_SHOW,
             EVENT_OBJECT_SHOW,
+            None,
+            Some(win_event_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+    };
+    let toast_loc_name_hook = unsafe {
+        SetWinEventHook(
+            EVENT_OBJECT_LOCATIONCHANGE,
+            EVENT_OBJECT_NAMECHANGE,
+            None,
+            Some(win_event_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+    };
+    let toast_uncloak_hook = unsafe {
+        SetWinEventHook(
+            EVENT_OBJECT_UNCLOAKED,
+            EVENT_OBJECT_UNCLOAKED,
             None,
             Some(win_event_proc),
             0,
@@ -2765,21 +2837,21 @@ pub fn run() {
         }
     }
 
-    if !fg_hook.is_invalid() {
-        unsafe {
-            let _ = UnhookWinEvent(fg_hook);
+    for hook in [
+        fg_hook,
+        menu_hook,
+        toast_create_hook,
+        toast_show_hook,
+        toast_loc_name_hook,
+        toast_uncloak_hook,
+    ] {
+        if !hook.is_invalid() {
+            unsafe {
+                let _ = UnhookWinEvent(hook);
+            }
         }
     }
-    if !menu_hook.is_invalid() {
-        unsafe {
-            let _ = UnhookWinEvent(menu_hook);
-        }
-    }
-    if !toast_show_hook.is_invalid() {
-        unsafe {
-            let _ = UnhookWinEvent(toast_show_hook);
-        }
-    }
+    notifications::shutdown_native_toast_suppression();
     APP_CTX.with(|cell| {
         *cell.borrow_mut() = None;
     });

@@ -109,6 +109,36 @@ fn is_valid_yt_video_id(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+fn is_social_non_music_source(source_hint: &str, title: &str) -> bool {
+    let sh = source_hint.to_ascii_lowercase();
+    let tl = title.to_ascii_lowercase();
+    sh == "facebook"
+        || sh.contains(" - facebook")
+        || sh.contains("| facebook")
+        || sh.contains("tiktok")
+        || tl.contains("#shorts")
+        || tl.contains("#short")
+        || tl.ends_with("| facebook")
+        || tl.ends_with("- facebook")
+        || tl.ends_with("| tiktok")
+        || tl.ends_with("- tiktok")
+}
+
+fn is_browser_source_hint(source_hint: &str) -> bool {
+    let sh = source_hint.to_ascii_lowercase();
+    sh.contains("youtube")
+        || sh.contains("yt music")
+        || sh.contains("chrome")
+        || sh.contains("edge")
+        || sh.contains("cốc cốc")
+        || sh.contains("firefox")
+        || sh.contains("brave")
+        || sh.contains("opera")
+        || sh.contains("vivaldi")
+        || sh.contains("soundcloud")
+        || sh.contains("spotify web")
+}
+
 impl LyricsController {
     pub fn request(
         &mut self,
@@ -120,7 +150,7 @@ impl LyricsController {
         video_id: Option<&str>,
     ) {
         let t = title.trim();
-        if t.is_empty() {
+        if t.is_empty() || is_social_non_music_source(source_hint, t) {
             self.clear();
             return;
         }
@@ -3388,8 +3418,11 @@ fn start_lyrics_service_inner(wake_ui: Arc<dyn Fn() + Send + Sync>) -> LyricsCon
                         source_hint,
                         video_id,
                     } => {
-                        // 1. Hot in-memory LRU cache (12 tracks)
-                        if let Some((cached_lines, cached_dur)) = cache.get(&cache_key) {
+                        const RAM_CACHE_MAX: usize = 24;
+                        // 1. Hot in-memory true LRU cache (24 tracks — instant 0ms on 1/N tab switch!)
+                        if let Some((cached_lines, cached_dur)) = cache.get(&cache_key).cloned() {
+                            cache_order.retain(|k| k != &cache_key);
+                            cache_order.push(cache_key);
                             notify_ui(TrackLyrics {
                                 track_key,
                                 status: if cached_lines.is_empty() {
@@ -3397,8 +3430,8 @@ fn start_lyrics_service_inner(wake_ui: Arc<dyn Fn() + Send + Sync>) -> LyricsCon
                                 } else {
                                     LyricStatus::Ready
                                 },
-                                lines: cached_lines.clone(),
-                                duration_secs: *cached_dur,
+                                lines: cached_lines,
+                                duration_secs: cached_dur,
                             });
                             continue;
                         }
@@ -3407,7 +3440,8 @@ fn start_lyrics_service_inner(wake_ui: Arc<dyn Fn() + Send + Sync>) -> LyricsCon
                         if let Some((disk_lines, disk_dur)) =
                             disk_cache.load(&cache_key, unix_secs())
                         {
-                            if cache_order.len() >= 12 {
+                            cache_order.retain(|k| k != &cache_key);
+                            if cache_order.len() >= RAM_CACHE_MAX {
                                 let oldest = cache_order.remove(0);
                                 cache.remove(&oldest);
                             }
@@ -3424,6 +3458,19 @@ fn start_lyrics_service_inner(wake_ui: Arc<dyn Fn() + Send + Sync>) -> LyricsCon
                                 duration_secs: disk_dur,
                             });
                             continue;
+                        }
+
+                        // 3. Debounce browser/YouTube cache misses briefly (380ms) so rapid 1/N
+                        //    switching or transient SMTC flaps never spam upstream lyrics APIs.
+                        if is_browser_source_hint(&source_hint) {
+                            match rx.recv_timeout(std::time::Duration::from_millis(380)) {
+                                Ok(newer) => {
+                                    pending = Some(newer);
+                                    continue;
+                                }
+                                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            }
                         }
 
                         notify_ui(TrackLyrics {
@@ -3481,9 +3528,10 @@ fn start_lyrics_service_inner(wake_ui: Arc<dyn Fn() + Send + Sync>) -> LyricsCon
                             );
                         }
 
-                        // Keep RAM cache tightly bounded to 12 recent tracks (~35 KB RAM max)
+                        // Keep RAM cache tightly bounded to 24 recent tracks (~70 KB RAM max)
                         if outcome.clean || !outcome.lines.is_empty() {
-                            if cache_order.len() >= 12 {
+                            cache_order.retain(|k| k != &cache_key);
+                            if cache_order.len() >= RAM_CACHE_MAX {
                                 let oldest = cache_order.remove(0);
                                 cache.remove(&oldest);
                             }

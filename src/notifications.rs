@@ -1,10 +1,12 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::hash::{Hash, Hasher};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-use windows::core::{w, Interface, PCWSTR, VARIANT};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use windows::core::{s, w, GUID, HRESULT, IUnknown, Interface, PCWSTR, PWSTR, VARIANT};
 use windows::Foundation::TypedEventHandler;
 use windows::UI::Notifications::Management::{
     UserNotificationListener, UserNotificationListenerAccessStatus,
@@ -13,17 +15,28 @@ use windows::UI::Notifications::{
     KnownNotificationBindings, NotificationKinds, UserNotification,
     UserNotificationChangedEventArgs, UserNotificationChangedKind,
 };
-use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, RECT, WPARAM};
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+use windows::Win32::Foundation::{
+    CloseHandle, BOOL, HANDLE, HWND, LPARAM, RECT, WAIT_OBJECT_0, WPARAM,
 };
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK};
+use windows::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, SetWindowRgn, HRGN};
+use windows::Win32::Storage::FileSystem::{
+    FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
+    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+    CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED,
+};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
     REG_VALUE_TYPE,
 };
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId, OpenProcess,
-    QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW, WaitForSingleObject, INFINITE, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest,
@@ -37,6 +50,7 @@ use windows::Win32::UI::Accessibility::{
     UIA_SelectionItemPatternId, UIA_TabControlTypeId, UIA_TabItemControlTypeId,
     UIA_TextControlTypeId, UIA_TogglePatternId, UIA_ValuePatternId,
 };
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, EnumWindows, FindWindowExW, GetClassNameW,
     GetForegroundWindow, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
@@ -69,6 +83,7 @@ pub struct NotificationController {
     pub enabled_flag: Arc<AtomicBool>,
     pub hide_native_flag: Arc<AtomicBool>,
     pub winrt_allowed_flag: Arc<AtomicBool>,
+    pub wpndb_active_flag: Arc<AtomicBool>,
     pub wake_tx: Sender<NotifWake>,
 }
 
@@ -96,7 +111,8 @@ impl NotificationController {
 #[derive(Clone, Copy, Debug)]
 pub enum NotifWake {
     ToastChanged,
-    ToastWindow { hwnd: isize, orig_x: i32, orig_y: i32 },
+    WpnDbChanged,
+    ToastWindow { hwnd: isize },
     ConfigChanged,
     ClearAll,
     RemoveWinRt(u32),
@@ -207,35 +223,38 @@ fn classify_brand(
 }
 
 fn strip_browser_suffix(raw: &str) -> String {
-    raw.split(" - Google Chrome")
-        .next()
-        .unwrap_or(raw)
-        .split(" - Microsoft")
-        .next()
-        .unwrap_or(raw)
-        .split(" - Cốc Cốc")
-        .next()
-        .unwrap_or(raw)
-        .split(" - Brave")
-        .next()
-        .unwrap_or(raw)
-        .split(" — Mozilla Firefox")
-        .next()
-        .unwrap_or(raw)
-        .split(" - Opera")
-        .next()
-        .unwrap_or(raw)
-        .split(" — Zen Browser")
-        .next()
-        .unwrap_or(raw)
-        .split(" - Audio playing")
-        .next()
-        .unwrap_or(raw)
-        .split(" - Đang phát âm thanh")
-        .next()
-        .unwrap_or(raw)
-        .trim()
-        .to_string()
+    let mut cleaned = raw.trim();
+
+    let browsers = [
+        " - Google Chrome",
+        " - Microsoft Edge",
+        " - Microsoft",
+        " - Cốc Cốc",
+        " - Brave",
+        " — Mozilla Firefox",
+        " - Opera",
+        " — Zen Browser",
+    ];
+    for browser in browsers {
+        if let Some(stripped) = cleaned.strip_suffix(browser) {
+            cleaned = stripped;
+            break;
+        }
+    }
+
+    let audio_states = [
+        " - Audio playing",
+        " - Đang phát âm thanh",
+    ];
+
+    for state in audio_states {
+        if let Some(stripped) = cleaned.strip_suffix(state) {
+            cleaned = stripped;
+            break;
+        }
+    }
+
+    cleaned.trim().to_string()
 }
 
 /// Parses a browser window or background tab title like "(2) Threads", "(1) Instagram", "(9+) Messenger".
@@ -1616,7 +1635,974 @@ pub fn activate_media_target(
         });
 }
 
-/// Snapshot fingerprint of a WinRT toast so in-place replaced/spammed toasts
+/// Fast lock-free guard read inside the `SetWinEventHook` hot path so unrelated window events
+/// pay zero mutex overhead when native popup suppression is disabled.
+static INTERCEPT_NATIVE_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Tracks native Windows toast popup HWNDs we have hidden/clipped/moved off-screen along with
+/// their original coordinates so we can cleanly restore them when the user disables suppression
+/// or exits DynamicRust.
+static SUPPRESSED_TOAST_HWNDS: OnceLock<Mutex<HashMap<isize, (i32, i32)>>> = OnceLock::new();
+
+/// Per-HWND throttle for dispatching UIA fallback extraction on animated toast windows
+/// (`EVENT_OBJECT_LOCATIONCHANGE` can fire at 60Hz while `ShellExperienceHost` slides a toast).
+static TOAST_UIA_DISPATCH_TIMES: OnceLock<Mutex<HashMap<isize, Instant>>> = OnceLock::new();
+
+fn suppressed_toast_map() -> &'static Mutex<HashMap<isize, (i32, i32)>> {
+    SUPPRESSED_TOAST_HWNDS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn toast_uia_dispatch_map() -> &'static Mutex<HashMap<isize, Instant>> {
+    TOAST_UIA_DISPATCH_TIMES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[inline]
+pub fn should_intercept_native_toasts() -> bool {
+    INTERCEPT_NATIVE_ACTIVE.load(Ordering::Relaxed)
+}
+
+pub fn sync_native_intercept_active(enabled: bool, hide_native: bool) {
+    let active = enabled && hide_native;
+    let prev = INTERCEPT_NATIVE_ACTIVE.swap(active, Ordering::Relaxed);
+    if !active && prev {
+        restore_suppressed_toast_windows();
+    } else if active && !prev {
+        hide_active_native_toast_windows();
+    }
+}
+
+/// Restores any previously clipped/off-screen native toast popup windows back to normal Windows
+/// behavior (clears empty GDI clip region and restores their original screen coordinates).
+pub fn restore_suppressed_toast_windows() {
+    let entries: Vec<(isize, (i32, i32))> = suppressed_toast_map()
+        .lock()
+        .map(|mut m| m.drain().collect())
+        .unwrap_or_default();
+    if let Ok(mut d) = toast_uia_dispatch_map().lock() {
+        d.clear();
+    }
+    for (hwnd_raw, (orig_x, orig_y)) in entries {
+        unsafe {
+            let hwnd = HWND(hwnd_raw as *mut _);
+            if !IsWindow(hwnd).as_bool() {
+                continue;
+            }
+            let _ = SetWindowRgn(hwnd, HRGN::default(), true);
+            let uncloak: u32 = 0;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAK,
+                &uncloak as *const u32 as *const c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+            if orig_x > -10000 && orig_y > -10000 {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    orig_x,
+                    orig_y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                );
+            }
+        }
+    }
+}
+
+// =================================================================================================
+// Layer 4: OS-level Windows Quiet Hours / Do Not Disturb Suppression (`CLSID_QuietHoursSettings`)
+// =================================================================================================
+
+const CLSID_QUIET_HOURS_SETTINGS: GUID = GUID::from_u128(0xf53321fa_34f8_4b7f_b9a3_361877cb94cf);
+const IID_QUIET_HOURS_SETTINGS: GUID = GUID::from_u128(0x6bff4732_81ec_4ffb_ae67_b6c1bc29631f);
+
+const QH_PROFILE_UNRESTRICTED: &str = "Microsoft.QuietHoursProfile.Unrestricted";
+const QH_PROFILE_ALARMS_ONLY: &str = "Microsoft.QuietHoursProfile.AlarmsOnly";
+const QH_PROFILE_PRIORITY_ONLY: &str = "Microsoft.QuietHoursProfile.PriorityOnly";
+
+/// Reads Windows kernel `WNF_SHEL_QUIETHOURS_ACTIVE_PROFILE_CHANGED` directly via `ntdll.dll`
+/// (0 = Unrestricted, 1 = PriorityOnly, 2 = AlarmsOnly) in <1µs with zero COM overhead.
+fn query_quiet_hours_wnf_state() -> Option<u32> {
+    type FnNtQueryWnf = unsafe extern "system" fn(
+        *const [u32; 2],
+        *const c_void,
+        *const c_void,
+        *mut u32,
+        *mut u8,
+        *mut u32,
+    ) -> i32;
+    static FN_QUERY_WNF: OnceLock<Option<FnNtQueryWnf>> = OnceLock::new();
+    let func = (*FN_QUERY_WNF.get_or_init(|| unsafe {
+        let ntdll = LoadLibraryW(w!("ntdll.dll")).ok()?;
+        let proc = GetProcAddress(ntdll, s!("NtQueryWnfStateData"))?;
+        Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, FnNtQueryWnf>(proc))
+    }))?;
+    unsafe {
+        let state_name: [u32; 2] = [0xA3BF_1C75, 0x0D83_063E];
+        let mut stamp = 0u32;
+        let mut val = 0u32;
+        let mut len = std::mem::size_of::<u32>() as u32;
+        let status = func(
+            &state_name,
+            std::ptr::null(),
+            std::ptr::null(),
+            &mut stamp,
+            &mut val as *mut u32 as *mut u8,
+            &mut len,
+        );
+        if status >= 0 && len >= 4 {
+            Some(val)
+        } else {
+            None
+        }
+    }
+}
+
+fn expected_wnf_for_profile(profile: &str) -> Option<u32> {
+    match profile {
+        QH_PROFILE_UNRESTRICTED => Some(0),
+        QH_PROFILE_PRIORITY_ONLY => Some(1),
+        QH_PROFILE_ALARMS_ONLY => Some(2),
+        _ => None,
+    }
+}
+
+fn set_quiet_hours_profile_verified(qh: &QuietHoursCom, profile: &str) -> bool {
+    let want_wnf = expected_wnf_for_profile(profile);
+    for attempt in 0..2 {
+        if !qh.set_profile(profile) {
+            return false;
+        }
+        for _ in 0..6 {
+            if let Some(target_wnf) = want_wnf {
+                if query_quiet_hours_wnf_state() == Some(target_wnf) {
+                    return true;
+                }
+            } else if qh.get_profile().as_deref() == Some(profile) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if qh.get_profile().as_deref() == Some(profile) {
+            return true;
+        }
+        if attempt == 0 {
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+    false
+}
+
+#[repr(C)]
+struct IQuietHoursSettingsVtbl {
+    query_interface:
+        unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    get_user_selected_profile: unsafe extern "system" fn(*mut c_void, *mut PWSTR) -> HRESULT,
+    put_user_selected_profile: unsafe extern "system" fn(*mut c_void, PCWSTR) -> HRESULT,
+}
+
+struct QuietHoursCom {
+    ptr: *mut c_void,
+}
+
+impl QuietHoursCom {
+    unsafe fn create() -> Option<Self> {
+        let unk: IUnknown =
+            CoCreateInstance(&CLSID_QUIET_HOURS_SETTINGS, None, CLSCTX_LOCAL_SERVER).ok()?;
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        let hr = unk.query(&IID_QUIET_HOURS_SETTINGS, &mut raw);
+        if hr.is_err() || raw.is_null() {
+            return None;
+        }
+        Some(Self { ptr: raw })
+    }
+
+    #[inline]
+    unsafe fn vtbl(&self) -> &IQuietHoursSettingsVtbl {
+        &*(*(self.ptr as *const *const IQuietHoursSettingsVtbl))
+    }
+
+    fn get_profile(&self) -> Option<String> {
+        unsafe {
+            let mut out = PWSTR::null();
+            let hr = (self.vtbl().get_user_selected_profile)(self.ptr, &mut out);
+            if hr.is_err() || out.is_null() {
+                return None;
+            }
+            let s = out.to_string().ok();
+            CoTaskMemFree(Some(out.0 as *const c_void));
+            s
+        }
+    }
+
+    fn set_profile(&self, profile: &str) -> bool {
+        let wide: Vec<u16> = profile.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            (self.vtbl().put_user_selected_profile)(self.ptr, PCWSTR(wide.as_ptr())).is_ok()
+        }
+    }
+}
+
+impl Drop for QuietHoursCom {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                let _ = (self.vtbl().release)(self.ptr);
+            }
+            self.ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+#[derive(Default)]
+struct QuietHoursState {
+    /// Original user Quiet Hours profile saved before DynamicRust enabled OS-level DND suppression.
+    owned_prev_profile: Option<String>,
+    /// The profile we actually applied (`AlarmsOnly` or `PriorityOnly`).
+    applied_profile: Option<String>,
+}
+
+static QUIET_HOURS_STATE: OnceLock<Mutex<QuietHoursState>> = OnceLock::new();
+
+fn quiet_hours_state() -> &'static Mutex<QuietHoursState> {
+    QUIET_HOURS_STATE.get_or_init(|| Mutex::new(QuietHoursState::default()))
+}
+
+fn quiet_hours_marker_path() -> PathBuf {
+    let base = std::env::var("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."));
+    base.join("DynamicRust").join(".quiet_hours_restore")
+}
+
+fn read_quiet_hours_marker() -> Option<String> {
+    let text = std::fs::read_to_string(quiet_hours_marker_path()).ok()?;
+    let trimmed = text.trim();
+    if trimmed.starts_with("Microsoft.QuietHoursProfile.") {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+fn write_quiet_hours_marker(profile: &str) {
+    let path = quiet_hours_marker_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, profile);
+}
+
+fn clear_quiet_hours_marker() {
+    let _ = std::fs::remove_file(quiet_hours_marker_path());
+}
+
+/// Synchronizes Windows Focus Assist / Do Not Disturb (`IQuietHoursSettings`) so native Windows
+/// toast banners are suppressed natively at the OS level (0ms flash, 0 native banner) whenever
+/// DynamicRust has a direct notification feed (`UserNotificationListener` or `wpndatabase.db`).
+///
+/// Always preserves and restores the user's original Quiet Hours profile when toggled off or on exit.
+fn sync_quiet_hours_suppression(should_suppress: bool) {
+    let Ok(mut state) = quiet_hours_state().lock() else {
+        return;
+    };
+
+    // Recover crash-persisted restore profile from an earlier unclean termination if present.
+    if state.owned_prev_profile.is_none() {
+        if let Some(recovered) = read_quiet_hours_marker() {
+            state.owned_prev_profile = Some(recovered);
+        }
+    }
+
+    if should_suppress {
+        if let Some(ref applied_prof) = state.applied_profile {
+            // Re-verify via zero-cost kernel WNF in case Windows' automatic fullscreen/game DND
+            // rule silently reset Quiet Hours back to Unrestricted (0).
+            let expected_wnf = expected_wnf_for_profile(applied_prof);
+            if expected_wnf.is_none() || query_quiet_hours_wnf_state() == expected_wnf {
+                return;
+            }
+            if let Some(qh) = unsafe { QuietHoursCom::create() } {
+                let _ = set_quiet_hours_profile_verified(&qh, applied_prof);
+            }
+            return;
+        }
+        let Some(qh) = (unsafe { QuietHoursCom::create() }) else {
+            return;
+        };
+        let Some(current) = qh.get_profile() else {
+            return;
+        };
+        if current == QH_PROFILE_ALARMS_ONLY && query_quiet_hours_wnf_state().unwrap_or(2) == 2 {
+            // Already at maximum suppression (either user-configured or from a prior crashed session).
+            if state.owned_prev_profile.is_some() {
+                state.applied_profile = Some(QH_PROFILE_ALARMS_ONLY.to_string());
+            }
+            return;
+        }
+
+        let prev_to_save = state
+            .owned_prev_profile
+            .clone()
+            .unwrap_or_else(|| current.clone());
+
+        // Try AlarmsOnly first (WNF=2: suppresses ALL app & system toast banners, even priority apps).
+        // Fall back to PriorityOnly (WNF=1: Windows 11 Do Not Disturb) if AlarmsOnly is rejected.
+        let mut applied: Option<&'static str> = None;
+        for candidate in [QH_PROFILE_ALARMS_ONLY, QH_PROFILE_PRIORITY_ONLY] {
+            if current == candidate
+                && expected_wnf_for_profile(candidate) == query_quiet_hours_wnf_state()
+            {
+                applied = Some(candidate);
+                break;
+            }
+            if set_quiet_hours_profile_verified(&qh, candidate) {
+                applied = Some(candidate);
+                break;
+            }
+        }
+
+        if let Some(target) = applied {
+            if target != prev_to_save {
+                write_quiet_hours_marker(&prev_to_save);
+                state.owned_prev_profile = Some(prev_to_save);
+                state.applied_profile = Some(target.to_string());
+            }
+        }
+    } else {
+        let Some(prev_profile) = state.owned_prev_profile.take() else {
+            state.applied_profile = None;
+            clear_quiet_hours_marker();
+            return;
+        };
+        let applied = state.applied_profile.take();
+        if let Some(qh) = unsafe { QuietHoursCom::create() } {
+            let current = qh.get_profile();
+            let should_restore = match (current.as_deref(), applied.as_deref()) {
+                (Some(cur), Some(app)) => cur == app,
+                (Some(cur), None) => {
+                    cur == QH_PROFILE_ALARMS_ONLY || cur == QH_PROFILE_PRIORITY_ONLY
+                }
+                _ => true,
+            };
+            if should_restore && current.as_deref() != Some(prev_profile.as_str()) {
+                let _ = set_quiet_hours_profile_verified(&qh, &prev_profile);
+            }
+        }
+        clear_quiet_hours_marker();
+    }
+}
+
+/// Synchronously restores both Windows Quiet Hours (if engaged by DynamicRust) and any suppressed
+/// native toast popup windows. Safe to call multiple times during shutdown (`WM_DESTROY`,
+/// `WM_ENDSESSION`, process exit).
+pub fn shutdown_native_toast_suppression() {
+    INTERCEPT_NATIVE_ACTIVE.store(false, Ordering::Relaxed);
+    restore_suppressed_toast_windows();
+    unsafe {
+        let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        sync_quiet_hours_suppression(false);
+        if com_ok {
+            CoUninitialize();
+        }
+    }
+}
+
+// =================================================================================================
+// Unpacked Windows Toast Stream via Built-in `winsqlite3.dll` (`wpndatabase.db`, READ-ONLY)
+// =================================================================================================
+
+const SQLITE_OK: c_int = 0;
+const SQLITE_ROW: c_int = 100;
+const SQLITE_OPEN_READONLY: c_int = 0x0000_0001;
+
+enum Sqlite3 {}
+enum Sqlite3Stmt {}
+
+type FnSqliteOpenV2 =
+    unsafe extern "C" fn(*const c_char, *mut *mut Sqlite3, c_int, *const c_char) -> c_int;
+type FnSqliteCloseV2 = unsafe extern "C" fn(*mut Sqlite3) -> c_int;
+type FnSqliteBusyTimeout = unsafe extern "C" fn(*mut Sqlite3, c_int) -> c_int;
+type FnSqlitePrepareV2 = unsafe extern "C" fn(
+    *mut Sqlite3,
+    *const c_char,
+    c_int,
+    *mut *mut Sqlite3Stmt,
+    *mut *const c_char,
+) -> c_int;
+type FnSqliteStep = unsafe extern "C" fn(*mut Sqlite3Stmt) -> c_int;
+type FnSqliteFinalize = unsafe extern "C" fn(*mut Sqlite3Stmt) -> c_int;
+type FnSqliteColumnInt64 = unsafe extern "C" fn(*mut Sqlite3Stmt, c_int) -> i64;
+type FnSqliteColumnText = unsafe extern "C" fn(*mut Sqlite3Stmt, c_int) -> *const u8;
+type FnSqliteColumnBlob = unsafe extern "C" fn(*mut Sqlite3Stmt, c_int) -> *const c_void;
+type FnSqliteColumnBytes = unsafe extern "C" fn(*mut Sqlite3Stmt, c_int) -> c_int;
+
+struct WinSqlite3Api {
+    open_v2: FnSqliteOpenV2,
+    close_v2: FnSqliteCloseV2,
+    busy_timeout: FnSqliteBusyTimeout,
+    prepare_v2: FnSqlitePrepareV2,
+    step: FnSqliteStep,
+    finalize: FnSqliteFinalize,
+    column_int64: FnSqliteColumnInt64,
+    column_text: FnSqliteColumnText,
+    column_blob: FnSqliteColumnBlob,
+    column_bytes: FnSqliteColumnBytes,
+}
+
+static WINSQLITE3_API: OnceLock<Option<WinSqlite3Api>> = OnceLock::new();
+
+fn winsqlite3() -> Option<&'static WinSqlite3Api> {
+    WINSQLITE3_API
+        .get_or_init(|| unsafe {
+            let hmod = LoadLibraryW(w!("winsqlite3.dll")).ok()?;
+            macro_rules! load_sym {
+                ($name:literal, $ty:ty) => {{
+                    let proc = GetProcAddress(hmod, s!($name))?;
+                    std::mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(proc)
+                }};
+            }
+            Some(WinSqlite3Api {
+                open_v2: load_sym!("sqlite3_open_v2", FnSqliteOpenV2),
+                close_v2: load_sym!("sqlite3_close_v2", FnSqliteCloseV2),
+                busy_timeout: load_sym!("sqlite3_busy_timeout", FnSqliteBusyTimeout),
+                prepare_v2: load_sym!("sqlite3_prepare_v2", FnSqlitePrepareV2),
+                step: load_sym!("sqlite3_step", FnSqliteStep),
+                finalize: load_sym!("sqlite3_finalize", FnSqliteFinalize),
+                column_int64: load_sym!("sqlite3_column_int64", FnSqliteColumnInt64),
+                column_text: load_sym!("sqlite3_column_text", FnSqliteColumnText),
+                column_blob: load_sym!("sqlite3_column_blob", FnSqliteColumnBlob),
+                column_bytes: load_sym!("sqlite3_column_bytes", FnSqliteColumnBytes),
+            })
+        })
+        .as_ref()
+}
+
+fn wpndb_dir_path() -> Option<PathBuf> {
+    let local = std::env::var("LOCALAPPDATA").ok()?;
+    let trimmed = local.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(
+        PathBuf::from(trimmed)
+            .join("Microsoft")
+            .join("Windows")
+            .join("Notifications"),
+    )
+}
+
+fn current_windows_filetime() -> i64 {
+    const UNIX_TO_FILETIME_SECS: u64 = 11_644_473_600;
+    let Ok(dur) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+        return 0;
+    };
+    let ticks = (dur.as_secs() + UNIX_TO_FILETIME_SECS)
+        .saturating_mul(10_000_000)
+        .saturating_add((dur.subsec_nanos() / 100) as u64);
+    ticks as i64
+}
+
+fn unescape_xml_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            if let Some(rel_semi) = input[i..].find(';') {
+                if rel_semi <= 12 {
+                    let entity = &input[i + 1..i + rel_semi];
+                    let decoded: Option<char> = match entity {
+                        "amp" => Some('&'),
+                        "lt" => Some('<'),
+                        "gt" => Some('>'),
+                        "quot" => Some('"'),
+                        "apos" => Some('\''),
+                        _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                            u32::from_str_radix(&entity[2..], 16)
+                                .ok()
+                                .and_then(char::from_u32)
+                        }
+                        _ if entity.starts_with('#') => {
+                            entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                        }
+                        _ => None,
+                    };
+                    if let Some(ch) = decoded {
+                        out.push(ch);
+                        i += rel_semi + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Extracts `<text ...>...</text>` content lines and optional attribution text from a Windows
+/// toast XML payload stored in `wpndatabase.db`.
+fn parse_toast_xml_payload(xml: &str) -> (Vec<String>, Option<String>) {
+    let cleaned = xml.trim_matches(|c: char| c == '\0' || c == '\u{FEFF}');
+    let mut lines: Vec<String> = Vec::new();
+    let mut attribution: Option<String> = None;
+    let mut pos = 0usize;
+
+    while pos < cleaned.len() {
+        let Some(open_rel) = cleaned[pos..].find('<') else {
+            break;
+        };
+        let tag_start = pos + open_rel;
+        let rest = &cleaned[tag_start + 1..];
+        let is_text_tag = rest.len() >= 4
+            && rest.as_bytes()[..4].eq_ignore_ascii_case(b"text")
+            && rest
+                .as_bytes()
+                .get(4)
+                .is_none_or(|b| matches!(b, b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/'));
+        if !is_text_tag {
+            pos = tag_start + 1;
+            continue;
+        }
+        let Some(tag_end_rel) = cleaned[tag_start..].find('>') else {
+            break;
+        };
+        let tag_end = tag_start + tag_end_rel;
+        let tag_header = &cleaned[tag_start..=tag_end];
+        if tag_header.ends_with("/>") {
+            pos = tag_end + 1;
+            continue;
+        }
+        let is_attribution = contains_ascii_ci(tag_header, "placement=\"attribution\"")
+            || contains_ascii_ci(tag_header, "placement='attribution'");
+
+        let body_start = tag_end + 1;
+        let mut close_idx: Option<usize> = None;
+        let mut scan = body_start;
+        while scan < cleaned.len() {
+            let Some(c_rel) = cleaned[scan..].find("</") else {
+                break;
+            };
+            let cand = scan + c_rel;
+            let after = &cleaned[cand + 2..];
+            if after.len() >= 5
+                && after.as_bytes()[..4].eq_ignore_ascii_case(b"text")
+                && after.as_bytes()[4] == b'>'
+            {
+                close_idx = Some(cand);
+                break;
+            }
+            scan = cand + 2;
+        }
+        let Some(body_end) = close_idx else {
+            break;
+        };
+        let raw_text = &cleaned[body_start..body_end];
+        let unescaped = unescape_xml_entities(raw_text);
+        let text = sanitize_notif_text(&unescaped, 220);
+        if !text.is_empty() {
+            if is_attribution {
+                if attribution.is_none() {
+                    attribution = Some(text);
+                }
+            } else {
+                lines.push(text);
+            }
+        }
+        pos = body_end + 7; // "</text>".len()
+    }
+
+    (lines, attribution)
+}
+
+fn friendly_app_name_from_primary_id(primary_id: &str) -> String {
+    let trimmed = primary_id.trim();
+    if trimmed.is_empty() {
+        return "Notification".to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "chrome" || lower.starts_with("chrome.") || lower.contains("google.chrome") {
+        return "Google Chrome".to_string();
+    }
+    if lower == "msedge" || lower.starts_with("msedge.") || lower.contains("microsoft.edge") {
+        return "Microsoft Edge".to_string();
+    }
+    if lower.contains("coccoc") {
+        return "Cốc Cốc".to_string();
+    }
+    if lower.contains("firefox") {
+        return "Firefox".to_string();
+    }
+    if lower.contains("brave") {
+        return "Brave".to_string();
+    }
+    if lower.contains("discord") {
+        return "Discord".to_string();
+    }
+    if lower.contains("zalo") {
+        return "Zalo".to_string();
+    }
+    if lower.contains("telegram") {
+        return "Telegram".to_string();
+    }
+    if lower.contains("whatsapp") {
+        return "WhatsApp".to_string();
+    }
+    if lower.contains("messenger") {
+        return "Messenger".to_string();
+    }
+    if lower.contains("outlook") {
+        return "Outlook".to_string();
+    }
+    if lower.contains("teams") {
+        return "Microsoft Teams".to_string();
+    }
+    if lower.contains("securityandmaintenance") || lower.contains("sechealthui") {
+        return "Windows Security".to_string();
+    }
+    if lower.starts_with("windows.systemtoast.") {
+        let rest = &trimmed["windows.systemtoast.".len()..];
+        let clean = sanitize_notif_text(rest, 40);
+        if !clean.is_empty() {
+            return clean;
+        }
+        return "Windows".to_string();
+    }
+    // File path like `C:\Users\...\Foo.exe` or `{GUID}\Foo\Bar.exe`
+    if trimmed.contains('\\') {
+        let base = trimmed.rsplit('\\').next().unwrap_or(trimmed);
+        let stem = base.strip_suffix(".exe").or_else(|| base.strip_suffix(".EXE")).unwrap_or(base);
+        let clean = sanitize_notif_text(stem, 48);
+        if !clean.is_empty() {
+            return clean;
+        }
+    }
+    // UWP AUMID like `Publisher.AppName_8wekyb3d8bbwe!App`
+    let before_bang = trimmed.split('!').next().unwrap_or(trimmed);
+    let before_pkg = before_bang.split('_').next().unwrap_or(before_bang);
+    let last_seg = before_pkg.rsplit('.').next().unwrap_or(before_pkg);
+    let clean = sanitize_notif_text(last_seg, 48);
+    if clean.is_empty() {
+        "Notification".to_string()
+    } else {
+        clean
+    }
+}
+
+/// Polls Windows' local Push Notification database (`wpndatabase.db`) read-only via built-in
+/// `winsqlite3.dll`. Returns `Some(banners)` on a valid read (even if empty), or `None` if the
+/// database cannot be opened/queried on this system.
+fn poll_wpndb_toasts(
+    seen_wpndb: &mut HashMap<i64, ToastSig>,
+    wpndb_seeded: &mut bool,
+    wpndb_seed_cutoff: &mut i64,
+    next_banner_id: &AtomicU64,
+) -> Option<Vec<NotifBanner>> {
+    let api = winsqlite3()?;
+    let db_path = wpndb_dir_path()?.join("wpndatabase.db");
+    if !db_path.exists() {
+        return None;
+    }
+    let c_path = CString::new(db_path.to_string_lossy().as_bytes()).ok()?;
+
+    let mut db: *mut Sqlite3 = std::ptr::null_mut();
+    let rc = unsafe { (api.open_v2)(c_path.as_ptr(), &mut db, SQLITE_OPEN_READONLY, std::ptr::null()) };
+    if rc != SQLITE_OK || db.is_null() {
+        if !db.is_null() {
+            unsafe {
+                let _ = (api.close_v2)(db);
+            }
+        }
+        return None;
+    }
+
+    struct DbGuard {
+        api: &'static WinSqlite3Api,
+        db: *mut Sqlite3,
+    }
+    impl Drop for DbGuard {
+        fn drop(&mut self) {
+            if !self.db.is_null() {
+                unsafe {
+                    let _ = (self.api.close_v2)(self.db);
+                }
+            }
+        }
+    }
+    let _db_guard = DbGuard { api, db };
+    unsafe {
+        let _ = (api.busy_timeout)(db, 150);
+    }
+
+    // Optional friendly DisplayName map from HandlerAssets (best-effort; ignore if schema differs).
+    let mut handler_names: HashMap<i64, String> = HashMap::new();
+    let assets_sql =
+        CString::new("SELECT HandlerId, AssetValue FROM HandlerAssets WHERE AssetKey = 'DisplayName'")
+            .ok();
+    if let Some(ref sql) = assets_sql {
+        let mut astmt: *mut Sqlite3Stmt = std::ptr::null_mut();
+        if unsafe { (api.prepare_v2)(db, sql.as_ptr(), -1, &mut astmt, std::ptr::null_mut()) }
+            == SQLITE_OK
+            && !astmt.is_null()
+        {
+            while unsafe { (api.step)(astmt) } == SQLITE_ROW {
+                let hid = unsafe { (api.column_int64)(astmt, 0) };
+                let ptr = unsafe { (api.column_text)(astmt, 1) };
+                if !ptr.is_null() {
+                    if let Ok(s) = unsafe { CStr::from_ptr(ptr as *const c_char) }.to_str() {
+                        let clean = sanitize_notif_text(s, 64);
+                        if !clean.is_empty() && !clean.starts_with("ms-resource:") {
+                            handler_names.insert(hid, clean);
+                        }
+                    }
+                }
+            }
+            unsafe {
+                let _ = (api.finalize)(astmt);
+            }
+        }
+    }
+
+    let queries = [
+        "SELECT n.Id, n.HandlerId, COALESCE(nh.PrimaryId, ''), n.Payload, COALESCE(n.ArrivalTime, 0), COALESCE(n.ExpiryTime, 0) \
+         FROM Notification n LEFT JOIN NotificationHandler nh ON n.HandlerId = nh.RecordId \
+         WHERE lower(COALESCE(n.Type, '')) = 'toast' ORDER BY n.ArrivalTime ASC",
+        "SELECT n.rowid, n.HandlerId, COALESCE(nh.PrimaryId, ''), n.Payload, COALESCE(n.ArrivalTime, 0), COALESCE(n.ExpiryTime, 0) \
+         FROM Notification n LEFT JOIN NotificationHandler nh ON n.HandlerId = nh.RecordId \
+         WHERE lower(COALESCE(n.Type, '')) = 'toast' ORDER BY n.ArrivalTime ASC",
+    ];
+
+    let mut stmt: *mut Sqlite3Stmt = std::ptr::null_mut();
+    for q in queries {
+        let Ok(csql) = CString::new(q) else { continue };
+        let prc = unsafe { (api.prepare_v2)(db, csql.as_ptr(), -1, &mut stmt, std::ptr::null_mut()) };
+        if prc == SQLITE_OK && !stmt.is_null() {
+            break;
+        }
+        stmt = std::ptr::null_mut();
+    }
+    if stmt.is_null() {
+        return None;
+    }
+
+    struct StmtGuard {
+        api: &'static WinSqlite3Api,
+        stmt: *mut Sqlite3Stmt,
+    }
+    impl Drop for StmtGuard {
+        fn drop(&mut self) {
+            if !self.stmt.is_null() {
+                unsafe {
+                    let _ = (self.api.finalize)(self.stmt);
+                }
+            }
+        }
+    }
+    let _stmt_guard = StmtGuard { api, stmt };
+
+    let now_ft = current_windows_filetime();
+    let mut live_ids: HashSet<i64> = HashSet::new();
+    let mut fresh: Vec<(i64, NotifBanner)> = Vec::new();
+    let mut seeded: Vec<(i64, NotifBanner)> = Vec::new();
+    let mut max_arrival = *wpndb_seed_cutoff;
+
+    while unsafe { (api.step)(stmt) } == SQLITE_ROW {
+        let nid = unsafe { (api.column_int64)(stmt, 0) };
+        let hid = unsafe { (api.column_int64)(stmt, 1) };
+        let arrival = unsafe { (api.column_int64)(stmt, 4) };
+        let expiry = unsafe { (api.column_int64)(stmt, 5) };
+
+        if expiry > 0 && now_ft > 0 && expiry < now_ft {
+            continue;
+        }
+        live_ids.insert(nid);
+        if arrival > max_arrival {
+            max_arrival = arrival;
+        }
+
+        if *wpndb_seeded {
+            if let Some(prev) = seen_wpndb.get(&nid) {
+                if prev.creation_ticks == arrival {
+                    continue;
+                }
+            }
+        }
+
+        let primary_id = unsafe {
+            let p = (api.column_text)(stmt, 2);
+            if p.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(p as *const c_char)
+                    .to_string_lossy()
+                    .into_owned()
+            }
+        };
+
+        let payload_xml = unsafe {
+            let blob = (api.column_blob)(stmt, 3);
+            let len = (api.column_bytes)(stmt, 3);
+            if blob.is_null() || len <= 0 {
+                String::new()
+            } else {
+                let bytes = std::slice::from_raw_parts(blob as *const u8, len as usize);
+                String::from_utf8_lossy(bytes).into_owned()
+            }
+        };
+        if payload_xml.is_empty() {
+            continue;
+        }
+
+        let (lines, attribution) = parse_toast_xml_payload(&payload_xml);
+        if lines.is_empty() {
+            continue;
+        }
+
+        let raw_app = handler_names
+            .get(&hid)
+            .cloned()
+            .unwrap_or_else(|| friendly_app_name_from_primary_id(&primary_id));
+        if contains_ascii_ci(&raw_app, "rustamic")
+            || contains_ascii_ci(&raw_app, "dynamic rust")
+            || contains_ascii_ci(&primary_id, "dynamicrust")
+            || contains_ascii_ci(&primary_id, "rustamic")
+        {
+            continue;
+        }
+
+        let title = sanitize_notif_text(lines.first().map(|s| s.as_str()).unwrap_or(&raw_app), 160);
+        let body = if lines.len() > 1 {
+            sanitize_notif_text(&lines[1..].join(" · "), 240)
+        } else {
+            String::new()
+        };
+
+        let brand_app_hint = attribution
+            .as_deref()
+            .filter(|a| !a.is_empty())
+            .map(|a| format!("{raw_app} {a}"))
+            .unwrap_or_else(|| raw_app.clone());
+        let (accent_hex, badge_text, brand_override) =
+            classify_brand(&brand_app_hint, &title, &body);
+        let display_app = brand_override
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| raw_app.clone());
+        let hint = brand_override.unwrap_or(raw_app.as_str()).to_string();
+
+        let sig = ToastSig {
+            creation_ticks: arrival,
+            content_hash: hash_text(&display_app, &title, &body),
+        };
+        let changed = seen_wpndb.get(&nid).map(|prev| *prev != sig).unwrap_or(true);
+        seen_wpndb.insert(nid, sig);
+
+        let banner_id = next_banner_id.fetch_add(1, Ordering::Relaxed).max(1);
+        let banner = NotifBanner {
+            id: banner_id,
+            app_name: display_app,
+            title,
+            body,
+            accent_hex,
+            badge_text,
+            target_hwnd: 0,
+            app_match_hint: hint,
+            unread_count: 0,
+            silent: !*wpndb_seeded,
+            winrt_id: None,
+        };
+
+        if !*wpndb_seeded {
+            seeded.push((arrival, banner));
+        } else if changed && (arrival == 0 || arrival >= *wpndb_seed_cutoff) {
+            fresh.push((arrival, banner));
+        }
+    }
+
+    seen_wpndb.retain(|id, _| live_ids.contains(id));
+
+    if !*wpndb_seeded {
+        *wpndb_seeded = true;
+        *wpndb_seed_cutoff = max_arrival;
+        seeded.sort_by_key(|(ticks, _)| *ticks);
+        let skip = seeded.len().saturating_sub(10);
+        return Some(seeded.into_iter().skip(skip).map(|(_, b)| b).collect());
+    }
+
+    *wpndb_seed_cutoff = max_arrival;
+    fresh.sort_by_key(|(ticks, _)| *ticks);
+    Some(fresh.into_iter().map(|(_, b)| b).collect())
+}
+
+fn spawn_wpndb_watcher(
+    enabled_flag: Arc<AtomicBool>,
+    winrt_allowed_flag: Arc<AtomicBool>,
+    wake_tx: Sender<NotifWake>,
+) {
+    let Some(dir) = wpndb_dir_path() else {
+        return;
+    };
+    if !dir.exists() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("wpndb-watch".to_string())
+        .stack_size(64 * 1024)
+        .spawn(move || {
+            let wide: Vec<u16> = dir
+                .to_string_lossy()
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let handle: HANDLE = match unsafe {
+                FindFirstChangeNotificationW(
+                    PCWSTR(wide.as_ptr()),
+                    false,
+                    FILE_NOTIFY_CHANGE_LAST_WRITE
+                        | FILE_NOTIFY_CHANGE_SIZE
+                        | FILE_NOTIFY_CHANGE_FILE_NAME,
+                )
+            } {
+                Ok(h) if !h.is_invalid() => h,
+                _ => return,
+            };
+
+            loop {
+                let wait = unsafe { WaitForSingleObject(handle, INFINITE) };
+                if wait != WAIT_OBJECT_0 {
+                    break;
+                }
+                // Coalesce rapid SQLite WAL write bursts into a single read with minimal latency.
+                std::thread::sleep(Duration::from_millis(15));
+                if unsafe { FindNextChangeNotification(handle) }.is_err() {
+                    break;
+                }
+                if enabled_flag.load(Ordering::Relaxed)
+                    && !winrt_allowed_flag.load(Ordering::Relaxed)
+                    && wake_tx.send(NotifWake::WpnDbChanged).is_err()
+                {
+                    break;
+                }
+            }
+
+            unsafe {
+                let _ = FindCloseChangeNotification(handle);
+            }
+        });
+}
+
+/// Snapshot fingerprint of a WinRT/WPN toast so in-place replaced/spammed toasts
 /// with the SAME `Id` still trigger whenever their CreationTime or text changes!
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ToastSig {
@@ -1628,34 +2614,66 @@ fn is_native_toast_title(lower: &str) -> bool {
     matches!(
         lower,
         "new notification"
+            | "notification"
             | "thông báo mới"
+            | "thông báo"
             | "新通知"
             | "新的通知"
+            | "通知"
             | "neue benachrichtigung"
+            | "benachrichtigung"
             | "nouvelle notification"
             | "nueva notificación"
+            | "notificación"
             | "新しい通知"
             | "새 알림"
+            | "알림"
             | "nova notificação"
+            | "notificação"
             | "nuova notifica"
+            | "notifica"
             | "nowe powiadomienie"
+            | "powiadomienie"
             | "новое уведомление"
+            | "уведомление"
+            | "nieuwe melding"
+            | "melding"
+            | "yeni bildirim"
+            | "bildirim"
+            | "การแจ้งเตือนใหม่"
+            | "การแจ้งเตือน"
+            | "pemberitahuan baru"
+            | "notifikasi baru"
     )
 }
 
-/// Strictly identifies the floating Windows 10/11 native toast popup CoreWindow
-/// (never matches Action Center / Notification Center, Quick Settings, or Start Menu).
+#[inline]
+fn utf16_slice_eq_ascii(buf: &[u16], expected: &[u8]) -> bool {
+    buf.len() == expected.len()
+        && buf
+            .iter()
+            .zip(expected.iter())
+            .all(|(&w, &b)| w == b as u16)
+}
+
+#[inline]
+fn is_toast_host_window_class(cls: &[u16]) -> bool {
+    utf16_slice_eq_ascii(cls, b"Windows.UI.Core.CoreWindow")
+        || utf16_slice_eq_ascii(cls, b"XamlExplorerHostIslandWindow")
+}
+
+/// Strictly identifies the floating Windows 10/11 native toast popup window across
+/// `ShellExperienceHost.exe`, `ShellHost.exe` (Windows 11 24H2/25H2), and `explorer.exe`
+/// at any display DPI (100%–300%). Never matches Action Center / Notification Center,
+/// Quick Settings, or Start Menu.
 pub fn is_native_toast_popup_window(hwnd: HWND) -> bool {
     unsafe {
         if hwnd.is_invalid() || !IsWindow(hwnd).as_bool() {
             return false;
         }
-        let mut cls = [0u16; 48];
+        let mut cls = [0u16; 64];
         let cn = GetClassNameW(hwnd, &mut cls);
-        if cn <= 0 {
-            return false;
-        }
-        if String::from_utf16_lossy(&cls[..cn as usize]) != "Windows.UI.Core.CoreWindow" {
+        if cn <= 0 || !is_toast_host_window_class(&cls[..cn as usize]) {
             return false;
         }
         let mut tbuf = [0u16; 96];
@@ -1673,22 +2691,62 @@ pub fn is_native_toast_popup_window(hwnd: HWND) -> bool {
         if GetWindowRect(hwnd, &mut rc).is_ok() {
             let w = rc.right - rc.left;
             let h = rc.bottom - rc.top;
-            if !(40..=680).contains(&w) || !(20..=520).contains(&h) {
-                return false;
+            if w != 0 || h != 0 {
+                let dpi = GetDpiForWindow(hwnd);
+                let scale = if dpi > 0 {
+                    (dpi as f32 / 96.0).max(1.0)
+                } else {
+                    1.0
+                };
+                let w_dip = (w as f32 / scale).round() as i32;
+                let h_dip = (h as f32 / scale).round() as i32;
+                if !(20..=760).contains(&w_dip) || !(16..=1050).contains(&h_dip) {
+                    return false;
+                }
             }
         }
         matches!(
             window_exe_name(hwnd).as_deref(),
-            Some("shellexperiencehost.exe" | "explorer.exe")
+            Some("shellexperiencehost.exe" | "shellhost.exe" | "explorer.exe")
         )
     }
 }
 
-/// Hides any currently visible native Windows toast popup window asynchronously.
+/// Applies an empty 0×0 clip region + off-screen coordinates + optional hide/cloak to a matched
+/// native toast popup window so Windows' slide-in animation cannot render a single pixel on screen.
+unsafe fn suppress_toast_hwnd_visual(hwnd: HWND, hide_now: bool) {
+    let mut rc = RECT::default();
+    if GetWindowRect(hwnd, &mut rc).is_ok() && rc.left > -10000 && rc.top > -10000 {
+        if let Ok(mut map) = suppressed_toast_map().lock() {
+            map.entry(hwnd.0 as isize).or_insert((rc.left, rc.top));
+        }
+    }
+    let rgn = CreateRectRgn(0, 0, 0, 0);
+    if !rgn.is_invalid() && SetWindowRgn(hwnd, rgn, true) == 0 {
+        let _ = DeleteObject(rgn);
+    }
+    let mut flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+    if hide_now {
+        flags |= SWP_HIDEWINDOW;
+    }
+    let _ = SetWindowPos(hwnd, None, -32000, -32000, 0, 0, flags);
+    if hide_now {
+        let _ = ShowWindowAsync(hwnd, SW_HIDE);
+        let cloak: u32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK,
+            &cloak as *const u32 as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+}
+
+/// Hides and clips any currently visible native Windows toast popup window asynchronously.
 pub fn hide_active_native_toast_windows() {
     unsafe extern "system" fn cb(hwnd: HWND, _lparam: LPARAM) -> BOOL {
         if IsWindowVisible(hwnd).as_bool() && is_native_toast_popup_window(hwnd) {
-            let _ = ShowWindowAsync(hwnd, SW_HIDE);
+            suppress_toast_hwnd_visual(hwnd, true);
         }
         BOOL(1)
     }
@@ -1697,11 +2755,13 @@ pub fn hide_active_native_toast_windows() {
     }
 }
 
-/// Called from `EVENT_OBJECT_SHOW` in <1ms whenever a top-level window is shown.
+/// Called from `SetWinEventHook` (`CREATE`, `SHOW`, `LOCATIONCHANGE`, `NAMECHANGE`, `UNCLOAKED`)
+/// in <1ms whenever a top-level shell window appears, uncloaks, renames, or slides into view.
 /// When hiding native toasts is enabled:
-/// - If WinRT `UserNotificationListener` is active: hides the native toast popup instantly (0 flash).
-/// - If running unpacked without WinRT access: shifts the toast offscreen asynchronously, reads its
-///   text via UIA on `notif-svc`, shows it on Dynamic Island, then hides & restores coordinates.
+/// - If WinRT `UserNotificationListener` or `wpndatabase.db` is active: clips, shifts off-screen,
+///   and hides the native toast popup immediately on every show/uncloak/animation frame (0 flash).
+/// - If falling back to UIA toast capture: clips to 0×0 & shifts off-screen immediately so 0 pixels
+///   are visible, reads text via UIA on `notif-svc`, invokes Dismiss, and keeps it hidden off-screen.
 pub fn try_intercept_native_toast_hwnd(hwnd: HWND, ctrl: &NotificationController) {
     if !ctrl.enabled_flag.load(Ordering::Relaxed) || !ctrl.hide_native_flag.load(Ordering::Relaxed)
     {
@@ -1710,30 +2770,35 @@ pub fn try_intercept_native_toast_hwnd(hwnd: HWND, ctrl: &NotificationController
     if !is_native_toast_popup_window(hwnd) {
         return;
     }
-    if ctrl.winrt_allowed_flag.load(Ordering::Relaxed) {
+    let has_direct_feed = ctrl.winrt_allowed_flag.load(Ordering::Relaxed)
+        || ctrl.wpndb_active_flag.load(Ordering::Relaxed);
+    if has_direct_feed {
         unsafe {
-            let _ = ShowWindowAsync(hwnd, SW_HIDE);
+            suppress_toast_hwnd_visual(hwnd, true);
         }
         return;
     }
     unsafe {
-        let mut rc = RECT::default();
-        if GetWindowRect(hwnd, &mut rc).is_ok() && rc.left > -10000 {
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                -32000,
-                -32000,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
-            );
-            let _ = ctrl.wake_tx.send(NotifWake::ToastWindow {
-                hwnd: hwnd.0 as isize,
-                orig_x: rc.left,
-                orig_y: rc.top,
-            });
-        }
+        suppress_toast_hwnd_visual(hwnd, false);
+    }
+    let key = hwnd.0 as isize;
+    let should_dispatch = toast_uia_dispatch_map()
+        .lock()
+        .map(|mut map| {
+            let now = Instant::now();
+            let recent = map
+                .get(&key)
+                .is_some_and(|t| now.duration_since(*t) < Duration::from_millis(250));
+            if !recent {
+                map.insert(key, now);
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(true);
+    if should_dispatch {
+        let _ = ctrl.wake_tx.send(NotifWake::ToastWindow { hwnd: key });
     }
 }
 
@@ -1804,6 +2869,7 @@ fn extract_toast_window_banner(
     };
 
     let mut lines: Vec<String> = Vec::new();
+    let mut root_el: Option<IUIAutomationElement> = None;
     for attempt in 0..2 {
         lines.clear();
         if let Ok(root) = unsafe { scanner.uia.ElementFromHandle(hwnd) } {
@@ -1823,11 +2889,18 @@ fn extract_toast_window_banner(
                     }
                 }
             }
+            root_el = Some(root);
         }
         if !lines.is_empty() || attempt == 1 {
             break;
         }
         std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // Safely invoke the native toast's Dismiss/Close button (by AutomationId only) so Windows ends
+    // its 5-second toast animation/queue timer immediately instead of re-showing or delaying the next toast.
+    if let Some(root) = root_el {
+        try_dismiss_toast_via_uia(&scanner.uia, &root);
     }
 
     if lines.is_empty() {
@@ -1874,6 +2947,38 @@ fn extract_toast_window_banner(
             winrt_id: None,
         },
     ))
+}
+
+fn try_dismiss_toast_via_uia(uia: &IUIAutomation, root: &IUIAutomationElement) {
+    unsafe {
+        let Ok(btn_cond) = uia.CreatePropertyCondition(
+            UIA_ControlTypePropertyId,
+            &VARIANT::from(UIA_ButtonControlTypeId.0),
+        ) else {
+            return;
+        };
+        let Ok(arr) = root.FindAll(TreeScope_Descendants, &btn_cond) else {
+            return;
+        };
+        let len = arr.Length().unwrap_or(0).min(12);
+        for i in 0..len {
+            let Ok(el) = arr.GetElement(i) else { continue };
+            let auto_id = el
+                .CurrentAutomationId()
+                .ok()
+                .map(|s| s.to_string().to_ascii_lowercase())
+                .unwrap_or_default();
+            if matches!(
+                auto_id.as_str(),
+                "dismissbutton" | "closebutton" | "toastdismissbutton"
+            ) {
+                if let Ok(pat) = el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
+                    let _ = pat.Invoke();
+                }
+                return;
+            }
+        }
+    }
 }
 
 fn extract_winrt_user_notification(
@@ -2050,12 +3155,16 @@ pub fn start_notification_service(
     let enabled_flag = Arc::new(AtomicBool::new(initially_enabled));
     let hide_native_flag = Arc::new(AtomicBool::new(initially_hide_native));
     let winrt_allowed_flag = Arc::new(AtomicBool::new(false));
+    let wpndb_active_flag = Arc::new(AtomicBool::new(false));
     let (wake_tx, wake_rx) = mpsc::channel::<NotifWake>();
+
+    sync_native_intercept_active(initially_enabled, initially_hide_native);
 
     let pending_ref = pending.clone();
     let enabled_ref = enabled_flag.clone();
     let hide_native_ref = hide_native_flag.clone();
     let winrt_allowed_ref = winrt_allowed_flag.clone();
+    let wpndb_active_ref = wpndb_active_flag.clone();
     let event_tx = wake_tx.clone();
 
     let _ = std::thread::Builder::new()
@@ -2079,6 +3188,14 @@ pub fn start_notification_service(
             let seen_toasts: Arc<Mutex<HashMap<u32, ToastSig>>> =
                 Arc::new(Mutex::new(HashMap::new()));
             let mut last_access_check = Instant::now() - Duration::from_secs(30);
+
+            // Unpacked fallback stream: Windows Push Notification SQLite DB (`wpndatabase.db`)
+            let mut wpndb_active = false;
+            let mut wpndb_seeded = false;
+            let mut wpndb_seed_cutoff: i64 = 0;
+            let mut wpndb_dirty = true;
+            let mut wpndb_watcher_started = false;
+            let mut seen_wpndb: HashMap<i64, ToastSig> = HashMap::new();
 
             // Browser tab unread state: (hwnd, brand) -> (last_count, last_clean_title)
             let mut tab_states: HashMap<(isize, &'static str), (u32, String)> = HashMap::new();
@@ -2154,16 +3271,25 @@ pub fn start_notification_service(
 
             loop {
                 if !enabled_ref.load(Ordering::Relaxed) {
+                    // Immediately restore Windows Quiet Hours & any suppressed native toast windows.
+                    sync_native_intercept_active(false, false);
+                    sync_quiet_hours_suppression(false);
                     // Scrub any cached notification metadata & UIA handles from RAM immediately when disabled
                     let has_seen = seen_toasts.lock().map(|g| !g.is_empty()).unwrap_or(false);
-                    if has_seen || !tab_states.is_empty() || uia_scanner.is_some() {
+                    if has_seen
+                        || !seen_wpndb.is_empty()
+                        || !tab_states.is_empty()
+                        || uia_scanner.is_some()
+                    {
                         if let Ok(mut g) = seen_toasts.lock() {
                             g.clear();
                         }
+                        seen_wpndb.clear();
                         tab_states.clear();
                         uia_scanner = None;
                         uia_attempted = false;
                         winrt_seeded = false;
+                        wpndb_seeded = false;
                         tabs_seeded = false;
                         if let Ok(mut g) = pending_ref.lock() {
                             g.clear();
@@ -2175,6 +3301,7 @@ pub fn start_notification_service(
                     }
                     while wake_rx.try_recv().is_ok() {}
                     toast_dirty = true;
+                    wpndb_dirty = true;
                     continue;
                 }
 
@@ -2197,6 +3324,7 @@ pub fn start_notification_service(
 
                 let mut fresh_banners: Vec<NotifBanner> = Vec::new();
                 let hide_native = hide_native_ref.load(Ordering::Relaxed);
+                sync_native_intercept_active(true, hide_native);
 
                 // 1. Event-driven WinRT Windows Action Center Toasts (0 polling when NotificationChanged is attached!)
                 if winrt_allowed && (toast_dirty || !winrt_event_attached) {
@@ -2210,7 +3338,37 @@ pub fn start_notification_service(
                             hide_native,
                         );
                     }
+                } else if !winrt_allowed && (wpndb_dirty || !wpndb_seeded) {
+                    // 1b. Unpacked Windows Push Notification SQLite DB (`wpndatabase.db`, READ-ONLY)
+                    wpndb_dirty = false;
+                    if let Some(db_banners) = poll_wpndb_toasts(
+                        &mut seen_wpndb,
+                        &mut wpndb_seeded,
+                        &mut wpndb_seed_cutoff,
+                        &next_banner_id,
+                    ) {
+                        if !wpndb_active {
+                            wpndb_active = true;
+                            wpndb_active_ref.store(true, Ordering::Relaxed);
+                        }
+                        if !wpndb_watcher_started {
+                            wpndb_watcher_started = true;
+                            spawn_wpndb_watcher(
+                                enabled_ref.clone(),
+                                winrt_allowed_ref.clone(),
+                                event_tx.clone(),
+                            );
+                        }
+                        if hide_native && !db_banners.is_empty() {
+                            hide_active_native_toast_windows();
+                        }
+                        fresh_banners = db_banners;
+                    }
                 }
+
+                // Engage OS-level Quiet Hours / Do Not Disturb ONLY when we have a direct OS toast
+                // feed (WinRT or wpndatabase.db) that continues delivering notifications under DND!
+                sync_quiet_hours_suppression(hide_native && (winrt_allowed || wpndb_active));
 
                 // 2. Background & Active Browser Tab Watcher using cached TabStrip + FindAllBuildCache
                 // (ZERO web DOM traversal, ZERO Electron UIA traffic, adaptive backoff when idle!)
@@ -2282,29 +3440,19 @@ pub fn start_notification_service(
                     NotifWake::ToastChanged => {
                         toast_dirty = true;
                     }
-                    NotifWake::ToastWindow {
-                        hwnd,
-                        orig_x,
-                        orig_y,
-                    } => {
+                    NotifWake::WpnDbChanged => {
+                        wpndb_dirty = true;
+                    }
+                    NotifWake::ToastWindow { hwnd } => {
                         let extracted =
                             extract_toast_window_banner(hwnd, &mut uia_scanner, &next_banner_id);
-                        unsafe {
-                            let h = HWND(hwnd as *mut _);
-                            let _ = ShowWindowAsync(h, SW_HIDE);
-                            let _ = SetWindowPos(
-                                h,
-                                None,
-                                orig_x,
-                                orig_y,
-                                0,
-                                0,
-                                SWP_NOSIZE
-                                    | SWP_NOZORDER
-                                    | SWP_NOACTIVATE
-                                    | SWP_HIDEWINDOW
-                                    | SWP_ASYNCWINDOWPOS,
-                            );
+                        if hide_native_ref.load(Ordering::Relaxed) {
+                            unsafe {
+                                let h = HWND(hwnd as *mut _);
+                                if IsWindow(h).as_bool() {
+                                    suppress_toast_hwnd_visual(h, true);
+                                }
+                            }
                         }
                         if let Some((hval, banner)) = extracted {
                             let dup = last_uia_toast_hash
@@ -2315,7 +3463,15 @@ pub fn start_notification_service(
                             }
                         }
                     }
-                    NotifWake::ConfigChanged => {}
+                    NotifWake::ConfigChanged => {
+                        let en = enabled_ref.load(Ordering::Relaxed);
+                        let hn = hide_native_ref.load(Ordering::Relaxed);
+                        sync_native_intercept_active(en, hn);
+                        sync_quiet_hours_suppression(en && hn && (winrt_allowed || wpndb_active));
+                        if en && !winrt_allowed {
+                            wpndb_dirty = true;
+                        }
+                    }
                     NotifWake::ClearAll => {
                         if let Ok(mut q) = pending_ref.lock() {
                             q.clear();
@@ -2354,6 +3510,13 @@ pub fn start_notification_service(
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
             }
+
+            // Clean restore on thread exit (channel dropped)
+            sync_native_intercept_active(false, false);
+            sync_quiet_hours_suppression(false);
+            unsafe {
+                CoUninitialize();
+            }
         });
 
     NotificationController {
@@ -2361,6 +3524,7 @@ pub fn start_notification_service(
         enabled_flag,
         hide_native_flag,
         winrt_allowed_flag,
+        wpndb_active_flag,
         wake_tx,
     }
 }
@@ -3260,5 +4424,86 @@ mod tests {
         assert!(priv_hits.mic);
         assert!(!priv_hits.camera);
         assert!(priv_hits.sys_stats);
+    }
+
+    #[test]
+    fn parses_wpndatabase_toast_xml_payload_and_entities() {
+        let xml = r#"<toast><visual><binding template="ToastGeneric"><text id="1">Alice &amp; Bob</text><text id="2">See &lt;docs&gt; &#x2764;</text><text/><text placement="attribution">messenger.com</text></binding></visual></toast>"#;
+        let (lines, attr) = parse_toast_xml_payload(xml);
+        assert_eq!(lines, vec!["Alice & Bob", "See <docs> \u{2764}"]);
+        assert_eq!(attr.as_deref(), Some("messenger.com"));
+    }
+
+    #[test]
+    fn maps_wpn_primary_ids_to_friendly_app_names() {
+        assert_eq!(friendly_app_name_from_primary_id("Chrome"), "Google Chrome");
+        assert_eq!(friendly_app_name_from_primary_id("MSEdge"), "Microsoft Edge");
+        assert_eq!(
+            friendly_app_name_from_primary_id("com.squirrel.Discord.Discord"),
+            "Discord"
+        );
+        assert_eq!(
+            friendly_app_name_from_primary_id(r"C:\Users\demo\AppData\Local\Programs\Zalo\Zalo.exe"),
+            "Zalo"
+        );
+        assert_eq!(
+            friendly_app_name_from_primary_id("5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App"),
+            "WhatsApp"
+        );
+        assert_eq!(
+            friendly_app_name_from_primary_id("Contoso.SampleApp_8wekyb3d8bbwe!App"),
+            "SampleApp"
+        );
+    }
+
+    #[test]
+    fn native_toast_matcher_accepts_toasts_and_excludes_shell_panels() {
+        assert!(is_native_toast_title("new notification"));
+        assert!(is_native_toast_title("notification"));
+        assert!(is_native_toast_title("thông báo mới"));
+        assert!(is_native_toast_title("thông báo"));
+        assert!(!is_native_toast_title("notification center"));
+        assert!(!is_native_toast_title("trung tâm thông báo"));
+        assert!(!is_native_toast_title("action center"));
+        assert!(!is_native_toast_title("quick settings"));
+
+        let core_w: Vec<u16> = "Windows.UI.Core.CoreWindow".encode_utf16().collect();
+        let xaml_w: Vec<u16> = "XamlExplorerHostIslandWindow".encode_utf16().collect();
+        let chrome_w: Vec<u16> = "Chrome_WidgetWin_1".encode_utf16().collect();
+        assert!(is_toast_host_window_class(&core_w));
+        assert!(is_toast_host_window_class(&xaml_w));
+        assert!(!is_toast_host_window_class(&chrome_w));
+    }
+
+    #[test]
+    #[ignore = "read-only live OS check for QuietHours COM, WNF state, and wpndatabase.db"]
+    fn live_windows_quiet_hours_and_wpndb_smoke() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        let qh_profile = unsafe { QuietHoursCom::create() }.and_then(|q| q.get_profile());
+        let wnf = query_quiet_hours_wnf_state();
+        println!("QuietHours COM profile={qh_profile:?}, WNF={wnf:?}");
+        assert!(
+            qh_profile.is_some(),
+            "CLSID_QuietHoursSettings should resolve on Windows 10/11"
+        );
+        assert!(wnf.is_some(), "WNF_SHEL_QUIETHOURS_ACTIVE_PROFILE_CHANGED should resolve");
+
+        let mut seen = HashMap::new();
+        let mut seeded = false;
+        let mut cutoff = 0i64;
+        let next_id = AtomicU64::new(1);
+        let db_res = poll_wpndb_toasts(&mut seen, &mut seeded, &mut cutoff, &next_id);
+        println!(
+            "wpndatabase.db opened: {}, seeded rows: {}, seen ids: {}",
+            db_res.is_some(),
+            db_res.as_ref().map(|v| v.len()).unwrap_or(0),
+            seen.len()
+        );
+        assert!(db_res.is_some(), "winsqlite3.dll should open wpndatabase.db read-only");
+        unsafe {
+            CoUninitialize();
+        }
     }
 }

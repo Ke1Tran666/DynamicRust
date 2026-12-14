@@ -7,7 +7,7 @@ use crate::notifications::NotifBanner;
 use crate::perf::HardwareProfile;
 use crate::renderer::{DecodedArt, NativeRenderer, Rgba, TextAlign};
 use crate::system::SystemStats;
-use crate::vpn::{VpnServer, VpnSnapshot, VpnStatus};
+use crate::vpn::{SteamCheckStatus, VpnServer, VpnSnapshot, VpnStatus};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub const CANVAS_W: f32 = 640.0;
@@ -146,6 +146,7 @@ pub enum WidgetAction {
     MediaLike,
     MediaSwitch,
     ActivateMediaSource,
+    CloseMediaTab,
     ToggleMute,
     ToggleAudioPicker,
     SelectAudioDevice(String),
@@ -211,6 +212,7 @@ pub enum WidgetAction {
     VpnToggleConnect,
     VpnSwitchNow,
     VpnRefresh,
+    VpnSteamAction,
     VpnSelectAuto,
     VpnSelectCountry(String),
     VpnCountryPagePrev,
@@ -258,6 +260,7 @@ pub enum UiEffect {
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     RemoveSystemNotification(u32),
     ActivateMediaSource,
+    CloseMediaTab,
     OpenFilePath(String),
     StartFileDragOut(String),
     TrimRam,
@@ -271,6 +274,7 @@ pub enum UiEffect {
     VpnConnectAuto,
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     VpnConnectServer(VpnServer),
+    VpnCheckSteam,
     VpnDisconnect,
 }
 
@@ -1890,7 +1894,7 @@ impl UiState {
         self.dirty = true;
     }
 
-    pub fn on_media_update(&mut self, media: MediaInfo) {
+    pub fn on_media_update(&mut self, mut media: MediaInfo) {
         let track_changed =
             media.title.trim() != self.media.title.trim()
                 || media.artist.trim() != self.media.artist.trim();
@@ -1980,6 +1984,14 @@ impl UiState {
         }
         if media.repeat_mode != self.media.repeat_mode {
             self.repeat_local = Some(media.repeat_mode);
+        }
+        if !track_changed
+            && media.thumbnail_id != 0
+            && media.thumbnail_id == self.media.thumbnail_id
+            && media.thumbnail_bytes.is_none()
+            && self.media.thumbnail_bytes.is_some()
+        {
+            media.thumbnail_bytes = self.media.thumbnail_bytes.take();
         }
         self.media = media;
         if self.is_spotify_active() {
@@ -2083,6 +2095,9 @@ impl UiState {
                 }
                 WidgetAction::ActivateMediaSource => {
                     effects.push(UiEffect::ActivateMediaSource);
+                }
+                WidgetAction::CloseMediaTab => {
+                    effects.push(UiEffect::CloseMediaTab);
                 }
                 WidgetAction::ToggleMute => effects.push(UiEffect::ToggleMute),
                 WidgetAction::ToggleAudioPicker => {
@@ -2443,6 +2458,18 @@ impl UiState {
                     self.vpn.loading_servers = true;
                     effects.push(UiEffect::VpnRefresh);
                 }
+                WidgetAction::VpnSteamAction => {
+                    if self.vpn.status == VpnStatus::Connected
+                        && matches!(
+                            self.vpn.steam_status,
+                            SteamCheckStatus::Blocked | SteamCheckStatus::PartialStore
+                        )
+                    {
+                        effects.push(UiEffect::VpnConnectAuto);
+                    } else {
+                        effects.push(UiEffect::VpnCheckSteam);
+                    }
+                }
                 WidgetAction::VpnToggleConnect => {
                     if matches!(self.vpn.status, VpnStatus::Connected | VpnStatus::Connecting) {
                         effects.push(UiEffect::VpnDisconnect);
@@ -2605,6 +2632,12 @@ impl UiState {
                             }
                     ) && w.rect.contains(self.mouse_x, self.mouse_y)
                 });
+            let over_media_switch = self.expanded_panel == ExpandedPanel::Media
+                && self.media.session_count > 1
+                && self.widgets.iter().any(|w| {
+                    matches!(w.action, WidgetAction::MediaSwitch)
+                        && w.rect.contains(self.mouse_x, self.mouse_y)
+                });
             let over_focus_time = self.expanded_panel == ExpandedPanel::Focus
                 && self.widgets.iter().any(|w| {
                     matches!(
@@ -2616,6 +2649,9 @@ impl UiState {
             if over_volume {
                 let step = if delta > 0 { 4 } else { -4 };
                 effects.push(UiEffect::AdjustVolume(step));
+            } else if over_media_switch && delta != 0 {
+                let step = if delta < 0 { 1 } else { -1 };
+                effects.push(UiEffect::MediaCmd(MediaCommand::SwitchSession(step)));
             } else if over_focus_time && delta != 0 {
                 let step = if delta > 0 { 60 } else { -60 };
                 self.step_focus_duration(step, &mut effects);
@@ -3066,8 +3102,8 @@ impl UiState {
         // filtering out temporary transparent-corner browser icons (Chrome/Edge logo flash!)
         // and holding the previous artwork cleanly until real artwork arrives!
         if self.media.thumbnail_id != self.art_id {
-            self.art_id = self.media.thumbnail_id;
             if let Some(bytes) = self.media.thumbnail_bytes.take() {
+                self.art_id = self.media.thumbnail_id;
                 if let Some(decoded) = r.decode_art(&bytes) {
                     let is_browser = matches!(
                         self.media.app_name.as_str(),
@@ -3085,6 +3121,7 @@ impl UiState {
                     }
                 }
             } else if self.media.thumbnail_id == 0 {
+                self.art_id = 0;
                 self.art = None;
             }
         } else if self.media.thumbnail_bytes.is_some() {
@@ -6479,6 +6516,57 @@ impl UiState {
                 action: WidgetAction::VpnRefresh,
             });
 
+            // Live Steam Store + Workshop reachability pill (1-click re-verify or auto-switch IP!)
+            if self.vpn.status == VpnStatus::Connected
+                || self.vpn.steam_status != SteamCheckStatus::Unknown
+            {
+                let (st_lbl, st_col, st_active) = match self.vpn.steam_status {
+                    SteamCheckStatus::Ready => ("Steam OK", emerald, true),
+                    SteamCheckStatus::Checking => ("Steam...", amber, false),
+                    SteamCheckStatus::PartialStore => ("Workshop \u{2715}", amber, false),
+                    SteamCheckStatus::Blocked => ("Steam \u{2715}", soft_red, false),
+                    SteamCheckStatus::Unknown => ("Steam ?", accent, false),
+                };
+                let st_w = (r.measure_text_width(st_lbl, family, 10.0 * fscale, 700).ceil() + 18.0)
+                    .clamp(58.0, 96.0);
+                let st_rect = RectF {
+                    x: ref_rect.x + ref_rect.w + 6.0,
+                    y: art_y + 2.0,
+                    w: st_w,
+                    h: 20.0,
+                };
+                if st_rect.x + st_rect.w <= cx + cw - pad_r - 86.0 {
+                    let st_hov = st_rect.contains(self.mouse_x, self.mouse_y);
+                    r.draw_glass_pill_btn(
+                        st_rect.x,
+                        st_rect.y,
+                        st_rect.w,
+                        st_rect.h,
+                        10.0,
+                        st_hov,
+                        st_active,
+                        st_col,
+                    );
+                    r.draw_text(
+                        st_lbl,
+                        st_rect.x,
+                        st_rect.y,
+                        st_rect.w,
+                        st_rect.h,
+                        family,
+                        10.0 * fscale,
+                        700,
+                        st_col,
+                        TextAlign::Center,
+                        crisp,
+                    );
+                    self.widgets.push(HitItem {
+                        rect: st_rect,
+                        action: WidgetAction::VpnSteamAction,
+                    });
+                }
+            }
+
             let panel_x = cx + pad_x;
             let panel_y = cy + 48.0 * s;
             let panel_w = (cw - pad_x - pad_r).max(120.0);
@@ -7136,44 +7224,37 @@ impl UiState {
                 rect: badge_rect,
                 action: WidgetAction::ActivateMediaSource,
             });
-        }
-
-        if self.media.session_count > 1 {
-            let sw_txt = format!("{}/{}", self.media.session_index + 1, self.media.session_count);
-            let sw_rect = RectF {
-                x: meta_x + badge_w + 6.0,
-                y: art_y,
-                w: 34.0,
-                h: badge_h,
-            };
-            let hov = sw_rect.contains(self.mouse_x, self.mouse_y);
-            r.draw_glass_pill_btn(
-                sw_rect.x,
-                sw_rect.y,
-                sw_rect.w,
-                sw_rect.h,
-                badge_h * 0.5,
-                hov,
-                false,
-                accent,
-            );
-            r.draw_text(
-                &sw_txt,
-                sw_rect.x,
-                sw_rect.y,
-                sw_rect.w,
-                sw_rect.h,
-                family,
-                10.0 * fscale,
-                600,
-                Rgba::new(1.0, 1.0, 1.0, 0.94),
-                TextAlign::Center,
-                crisp,
-            );
-            self.widgets.push(HitItem {
-                rect: sw_rect,
-                action: WidgetAction::MediaSwitch,
-            });
+            if self.media.raw_app_id.starts_with("bridge:") {
+                let close_rect = RectF {
+                    x: meta_x + badge_w + 6.0,
+                    y: art_y,
+                    w: badge_h,
+                    h: badge_h,
+                };
+                let close_hov = close_rect.contains(self.mouse_x, self.mouse_y);
+                let close_cx = close_rect.x + badge_h * 0.5;
+                let close_cy = close_rect.y + badge_h * 0.5;
+                r.draw_glass_circle_btn(
+                    close_cx,
+                    close_cy,
+                    badge_h * 0.5,
+                    close_hov,
+                    false,
+                    false,
+                    Rgba::u8(248, 113, 113, 1.0),
+                );
+                let x_col = if close_hov {
+                    Rgba::u8(252, 165, 165, 1.0)
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.78)
+                };
+                r.draw_line(close_cx - 3.3, close_cy - 3.3, close_cx + 3.3, close_cy + 3.3, 1.5, x_col);
+                r.draw_line(close_cx + 3.3, close_cy - 3.3, close_cx - 3.3, close_cy + 3.3, 1.5, x_col);
+                self.widgets.push(HitItem {
+                    rect: close_rect,
+                    action: WidgetAction::CloseMediaTab,
+                });
+            }
         }
 
         let title = if self.media.has_session {
@@ -7905,7 +7986,20 @@ impl UiState {
             h: 27.0,
         };
         let viz_x = next_btn_x + 2.0;
-        if vol_btn.x - viz_x >= 24.0 {
+        let has_switcher = self.media.session_count > 1;
+        let sw_w = if self.media.session_count >= 10 {
+            44.0
+        } else {
+            38.0
+        };
+        let sw_h = 22.0;
+        let gap_total = vol_btn.x - next_btn_x;
+        let show_viz = if has_switcher {
+            gap_total >= sw_w + 28.0
+        } else {
+            vol_btn.x - viz_x >= 24.0
+        };
+        if show_viz {
             draw_visualizer_scaled(
                 r,
                 viz_x,
@@ -7918,6 +8012,50 @@ impl UiState {
                 self.spectrum_beat,
                 accent,
             );
+        }
+        if has_switcher {
+            let left_bound = if show_viz {
+                viz_x + 20.0
+            } else {
+                next_btn_x + 2.0
+            };
+            let avail = (vol_btn.x - 4.0 - left_bound).max(sw_w);
+            let sw_x = left_bound + ((avail - sw_w) * 0.5).max(0.0);
+            let sw_rect = RectF {
+                x: sw_x,
+                y: ctrl_y - sw_h * 0.5,
+                w: sw_w,
+                h: sw_h,
+            };
+            let sw_hov = sw_rect.contains(self.mouse_x, self.mouse_y);
+            r.draw_glass_pill_btn(
+                sw_rect.x,
+                sw_rect.y,
+                sw_rect.w,
+                sw_rect.h,
+                sw_h * 0.5,
+                sw_hov,
+                false,
+                accent,
+            );
+            let sw_txt = format!("{}/{}", self.media.session_index + 1, self.media.session_count);
+            r.draw_text(
+                &sw_txt,
+                sw_rect.x,
+                sw_rect.y,
+                sw_rect.w,
+                sw_rect.h,
+                family,
+                10.5 * fscale,
+                600,
+                Rgba::new(1.0, 1.0, 1.0, 0.94),
+                TextAlign::Center,
+                crisp,
+            );
+            self.widgets.push(HitItem {
+                rect: sw_rect,
+                action: WidgetAction::MediaSwitch,
+            });
         }
         let vol_hov = vol_btn.contains(self.mouse_x, self.mouse_y);
         r.draw_glass_circle_btn(
