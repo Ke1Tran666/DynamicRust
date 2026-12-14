@@ -161,7 +161,7 @@ cargo build --release
 
 ```text
 Windows: target/release/dynamic-rust.exe  (or ./packaging/build-msix.ps1)
-macOS:   ./packaging/build-macos-dmg.sh v1.7.2
+macOS:   ./packaging/build-macos-dmg.sh v1.7.3
 Linux:   target/release/dynamic-rust
 ```
 
