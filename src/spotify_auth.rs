@@ -462,9 +462,9 @@ pub fn start_oauth_login(
                             let ok = got_state.as_deref() == Some(state_short.as_str())
                                 && got_code.as_ref().is_some_and(|c| !c.is_empty());
                             let html = if ok {
-                                "<html><body style='font-family:sans-serif;background:#111;color:#fff;text-align:center;padding-top:60px'><h2>Connected to Rustamic!</h2><p>You can close this tab and return to Rustamic.</p></body></html>"
+                                "<html><body style='font-family:sans-serif;background:#111;color:#fff;text-align:center;padding-top:60px'><h2>Connected to OrbiBar!</h2><p>You can close this tab and return to OrbiBar.</p></body></html>"
                             } else {
-                                "<html><body style='font-family:sans-serif;background:#111;color:#f87171;text-align:center;padding-top:60px'><h2>Spotify authorization failed</h2><p>Please try again from Rustamic Studio.</p></body></html>"
+                                "<html><body style='font-family:sans-serif;background:#111;color:#f87171;text-align:center;padding-top:60px'><h2>Spotify authorization failed</h2><p>Please try again from OrbiBar Studio.</p></body></html>"
                             };
                             let resp = format!(
                                 "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",

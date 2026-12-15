@@ -1023,7 +1023,7 @@ fn build_status_item(
     if let Some(btn) = item.button(mtm) {
         let title = NSString::from_str("●");
         btn.setTitle(&title);
-        let tip = NSString::from_str("Rustamic — Dynamic Island");
+        let tip = NSString::from_str("OrbiBar");
         btn.setToolTip(Some(&tip));
     }
 

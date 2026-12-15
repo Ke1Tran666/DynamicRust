@@ -341,7 +341,7 @@ pub fn set_start_with_windows(enable: bool) -> bool {
         }
     }
     let content = format!(
-        "[Desktop Entry]\nType=Application\nName=Rustamic\nComment=Native Rust Liquid Glass Dynamic Island\nExec=\"{}\"\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
+        "[Desktop Entry]\nType=Application\nName=OrbiBar\nComment=Native Rust Liquid Glass Floating Bar\nExec=\"{}\"\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
         exe.display()
     );
     fs::write(path, content).is_ok()

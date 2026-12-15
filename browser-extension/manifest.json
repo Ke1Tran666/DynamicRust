@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Rustamic Media Bridge",
+  "name": "OrbiBar Media Bridge",
   "version": "1.2.0",
-  "description": "Multi-tab media isolation (YouTube, YT Music, Facebook, Spotify Web, SoundCloud) and YouTube AdBlock for Rustamic.",
+  "description": "Multi-tab media isolation (YouTube, YT Music, Facebook, Spotify Web, SoundCloud) and YouTube AdBlock for OrbiBar.",
   "permissions": [
     "tabs",
     "scripting",
@@ -20,7 +20,7 @@
     "service_worker": "service-worker.js"
   },
   "action": {
-    "default_title": "Rustamic Media Bridge",
+    "default_title": "OrbiBar Media Bridge",
     "default_popup": "popup.html",
     "default_icon": {
       "16": "icons/icon-16.png",

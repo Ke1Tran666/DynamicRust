@@ -2,7 +2,8 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use windows::core::{implement, s, w, PCWSTR};
+use windows::core::{h, implement, s, w, PCWSTR};
+use windows::ApplicationModel::{Package, StartupTask, StartupTaskState};
 use windows::Win32::Foundation::{
     CloseHandle, FreeLibrary, BOOL, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP,
     DRAGDROP_S_USEDEFAULTCURSORS, FILETIME, GENERIC_READ, HANDLE, HMODULE, HWND, LPARAM, RECT,
@@ -43,6 +44,7 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
+use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 use windows::Win32::System::Threading::{
     CreateEventW, GetSystemTimes, OpenProcess, QueryFullProcessImageNameW, SetEvent,
     WaitForMultipleObjects, INFINITE, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -639,21 +641,87 @@ pub fn is_fullscreen_app_active(self_hwnd: HWND) -> bool {
 }
 
 const RUN_KEY_PATH: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-const RUN_VALUE_NAME: PCWSTR = w!("Rustamic");
+const RUN_VALUE_NAME: PCWSTR = w!("OrbiBar");
+const LEGACY_RUN_VALUE_NAME: PCWSTR = w!("Rustamic");
+
+/// Returns `true` when running inside an MSIX / Microsoft Store package identity.
+pub fn is_msix_packaged() -> bool {
+    Package::Current().is_ok()
+}
+
+fn query_msix_startup_enabled() -> Option<bool> {
+    std::thread::spawn(|| unsafe {
+        let init_ok = RoInitialize(RO_INIT_MULTITHREADED).is_ok();
+        let res = StartupTask::GetAsync(h!("OrbiBarStartup"))
+            .and_then(|op| op.get())
+            .and_then(|task| task.State())
+            .map(|state| {
+                matches!(
+                    state,
+                    StartupTaskState::Enabled | StartupTaskState::EnabledByPolicy
+                )
+            })
+            .ok();
+        if init_ok {
+            RoUninitialize();
+        }
+        res
+    })
+    .join()
+    .ok()
+    .flatten()
+}
+
+fn set_msix_startup_enabled(enable: bool) -> bool {
+    std::thread::spawn(move || unsafe {
+        let init_ok = RoInitialize(RO_INIT_MULTITHREADED).is_ok();
+        let ok = StartupTask::GetAsync(h!("OrbiBarStartup"))
+            .and_then(|op| op.get())
+            .map(|task| {
+                if enable {
+                    task.RequestEnableAsync()
+                        .and_then(|op| op.get())
+                        .map(|state| {
+                            matches!(
+                                state,
+                                StartupTaskState::Enabled | StartupTaskState::EnabledByPolicy
+                            )
+                        })
+                        .unwrap_or(false)
+                } else {
+                    task.Disable().is_ok()
+                }
+            })
+            .unwrap_or(false);
+        if init_ok {
+            RoUninitialize();
+        }
+        ok
+    })
+    .join()
+    .unwrap_or(false)
+}
 
 pub fn is_start_with_windows() -> bool {
+    if is_msix_packaged() {
+        return query_msix_startup_enabled().unwrap_or(false);
+    }
     unsafe {
         let mut hkey = HKEY::default();
         if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY_PATH, 0, KEY_READ, &mut hkey).is_err() {
             return false;
         }
-        let exists = RegQueryValueExW(hkey, RUN_VALUE_NAME, None, None, None, None).is_ok();
+        let exists = RegQueryValueExW(hkey, RUN_VALUE_NAME, None, None, None, None).is_ok()
+            || RegQueryValueExW(hkey, LEGACY_RUN_VALUE_NAME, None, None, None, None).is_ok();
         let _ = RegCloseKey(hkey);
         exists
     }
 }
 
 pub fn set_start_with_windows(enable: bool) -> bool {
+    if is_msix_packaged() {
+        return set_msix_startup_enabled(enable);
+    }
     unsafe {
         let mut hkey = HKEY::default();
         if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY_PATH, 0, KEY_SET_VALUE, &mut hkey).is_err() {
@@ -672,6 +740,7 @@ pub fn set_start_with_windows(enable: bool) -> bool {
                         wide.as_ptr() as *const u8,
                         wide.len() * std::mem::size_of::<u16>(),
                     );
+                    let _ = RegDeleteValueW(hkey, LEGACY_RUN_VALUE_NAME);
                     RegSetValueExW(hkey, RUN_VALUE_NAME, 0, REG_SZ, Some(bytes)).is_ok()
                 }
             } else {
@@ -679,6 +748,7 @@ pub fn set_start_with_windows(enable: bool) -> bool {
             }
         } else {
             let _ = RegDeleteValueW(hkey, RUN_VALUE_NAME);
+            let _ = RegDeleteValueW(hkey, LEGACY_RUN_VALUE_NAME);
             true
         };
         let _ = RegCloseKey(hkey);

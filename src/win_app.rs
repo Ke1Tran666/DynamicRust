@@ -2489,7 +2489,7 @@ pub fn run() {
         CreateWindowExW(
             ex_style,
             class_name,
-            PCWSTR(w!("Rustamic").as_ptr()),
+            PCWSTR(w!("OrbiBar").as_ptr()),
             WS_POPUP,
             0,
             0,

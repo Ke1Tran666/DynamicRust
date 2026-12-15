@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Builds a Microsoft Store-ready MSIX package for Rustamic (Dynamic Rust).
+  Builds a Microsoft Store-ready MSIX package for OrbiBar.
 
 .EXAMPLE
   .\packaging\build-msix.ps1                    # Store upload package (unsigned; Store re-signs it)
@@ -9,6 +9,7 @@
 #>
 param(
     [string]$Version = "1.0.0.0",
+    [string]$Publisher = "CN=00000000-0000-0000-0000-000000000000",
     [switch]$SignTest,
     [switch]$SkipBuild
 )
@@ -20,7 +21,6 @@ $dist    = Join-Path $root "dist"
 $stage   = Join-Path $dist "msix-stage"
 $assets  = Join-Path $stage "Assets"
 $iconSrc = Join-Path $crate "icons\icon.png"
-$publisher = "CN=5FB25B65-4CCD-40F0-B037-DD1069AA0F94"
 
 if ($Version -notmatch '^\d+\.\d+\.\d+\.0$') {
     throw "Version must look like X.Y.Z.0 (Microsoft Store reserves the last number)."
@@ -56,8 +56,10 @@ if (-not (Test-Path $exe)) { throw "Missing $exe" }
 # ---------- 2. Stage package layout ----------
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $assets | Out-Null
-Copy-Item $exe (Join-Path $stage "Rustamic.exe")
-(Get-Content (Join-Path $PSScriptRoot "msix\AppxManifest.xml") -Raw).Replace("__VERSION__", $Version) |
+Copy-Item $exe (Join-Path $stage "OrbiBar.exe")
+(Get-Content (Join-Path $PSScriptRoot "msix\AppxManifest.xml") -Raw).
+    Replace("__VERSION__", $Version).
+    Replace('Publisher="CN=00000000-0000-0000-0000-000000000000"', "Publisher=`"$Publisher`"") |
     Set-Content -Path (Join-Path $stage "AppxManifest.xml") -Encoding UTF8
 
 # ---------- 3. Generate Store visual assets from icon.png ----------
@@ -102,29 +104,29 @@ if ($LASTEXITCODE -ne 0) { throw "makepri failed" }
 Remove-Item $priConfig -Force
 
 # ---------- 5. Pack MSIX ----------
-$msix = Join-Path $dist "Rustamic_$($Version)_x64.msix"
+$msix = Join-Path $dist "OrbiBar_$($Version)_x64.msix"
 & $makeappx pack /d $stage /p $msix /o | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "makeappx pack failed" }
 Write-Host "Store upload package: $msix" -ForegroundColor Green
 
 # ---------- 6. Optional: self-signed copy for local sideload test ----------
 if ($SignTest) {
-    $pfx = Join-Path $dist "RustamicTest.pfx"
-    $pwd = ConvertTo-SecureString -String "rustamic-test" -Force -AsPlainText
-    $cert = Get-ChildItem Cert:\CurrentUser\My | Where-Object { $_.Subject -eq $publisher -and $_.FriendlyName -eq "Rustamic Test" } | Select-Object -First 1
+    $pfx = Join-Path $dist "OrbiBarTest.pfx"
+    $pwd = ConvertTo-SecureString -String "orbibar-test" -Force -AsPlainText
+    $cert = Get-ChildItem Cert:\CurrentUser\My | Where-Object { $_.Subject -eq $Publisher -and $_.FriendlyName -eq "OrbiBar Test" } | Select-Object -First 1
     if (-not $cert) {
-        $cert = New-SelfSignedCertificate -Type Custom -Subject $publisher -KeyUsage DigitalSignature `
-            -FriendlyName "Rustamic Test" -CertStoreLocation "Cert:\CurrentUser\My" `
+        $cert = New-SelfSignedCertificate -Type Custom -Subject $Publisher -KeyUsage DigitalSignature `
+            -FriendlyName "OrbiBar Test" -CertStoreLocation "Cert:\CurrentUser\My" `
             -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3", "2.5.29.19={text}")
     }
     Export-PfxCertificate -Cert $cert -FilePath $pfx -Password $pwd | Out-Null
-    Export-Certificate -Cert $cert -FilePath (Join-Path $dist "RustamicTest.cer") | Out-Null
+    Export-Certificate -Cert $cert -FilePath (Join-Path $dist "OrbiBarTest.cer") | Out-Null
 
-    $testMsix = Join-Path $dist "Rustamic_$($Version)_x64_TEST.msix"
+    $testMsix = Join-Path $dist "OrbiBar_$($Version)_x64_TEST.msix"
     Copy-Item $msix $testMsix -Force
-    & $signtool sign /fd SHA256 /f $pfx /p "rustamic-test" $testMsix | Out-Null
+    & $signtool sign /fd SHA256 /f $pfx /p "orbibar-test" $testMsix | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "signtool failed" }
     Write-Host "Test package (self-signed): $testMsix" -ForegroundColor Yellow
-    Write-Host "Install once as admin:  Import-Certificate -FilePath dist\RustamicTest.cer -CertStoreLocation Cert:\LocalMachine\TrustedPeople" -ForegroundColor Yellow
+    Write-Host "Install once as admin:  Import-Certificate -FilePath dist\OrbiBarTest.cer -CertStoreLocation Cert:\LocalMachine\TrustedPeople" -ForegroundColor Yellow
     Write-Host "Then double-click the _TEST.msix (or Add-AppxPackage)." -ForegroundColor Yellow
 }

@@ -7,18 +7,18 @@
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
   IgnorableNamespaces="uap uap3 desktop rescap">
 
-  <!-- Values reserved in Partner Center > Rustamic > Product identity -->
+  <!-- Replace Name & Publisher with your reserved values from Partner Center > OrbiBar > Product identity -->
   <Identity
-    Name="AndrewNg.Rustamic"
-    Publisher="CN=5FB25B65-4CCD-40F0-B037-DD1069AA0F94"
+    Name="OrbiBar.App"
+    Publisher="CN=00000000-0000-0000-0000-000000000000"
     Version="__VERSION__"
     ProcessorArchitecture="x64" />
 
   <Properties>
-    <DisplayName>Rustamic</DisplayName>
-    <PublisherDisplayName>AndrewNg</PublisherDisplayName>
+    <DisplayName>OrbiBar</DisplayName>
+    <PublisherDisplayName>OrbiBar</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
-    <Description>Liquid-glass Dynamic Island for Windows, written in pure native Rust (Direct2D + DirectComposition).</Description>
+    <Description>Liquid-glass floating HUD bar for Windows, written in pure native Rust (Direct2D + DirectComposition).</Description>
   </Properties>
 
   <Dependencies>
@@ -32,20 +32,20 @@
   </Resources>
 
   <Applications>
-    <Application Id="Rustamic" Executable="Rustamic.exe" EntryPoint="Windows.FullTrustApplication">
+    <Application Id="OrbiBar" Executable="OrbiBar.exe" EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements
-        DisplayName="Rustamic"
-        Description="Liquid-glass Dynamic Island for Windows"
+        DisplayName="OrbiBar"
+        Description="Liquid-glass floating HUD bar for Windows"
         BackgroundColor="transparent"
         Square150x150Logo="Assets\Square150x150Logo.png"
         Square44x44Logo="Assets\Square44x44Logo.png">
-        <uap:DefaultTile Wide310x150Logo="Assets\Wide310x150Logo.png" ShortName="Rustamic" />
+        <uap:DefaultTile Wide310x150Logo="Assets\Wide310x150Logo.png" ShortName="OrbiBar" />
       </uap:VisualElements>
 
       <Extensions>
         <!-- Store-compliant "start with Windows" (user can toggle it in Task Manager > Startup apps) -->
-        <desktop:Extension Category="windows.startupTask" Executable="Rustamic.exe" EntryPoint="Windows.FullTrustApplication">
-          <desktop:StartupTask TaskId="RustamicStartup" Enabled="true" DisplayName="Rustamic" />
+        <desktop:Extension Category="windows.startupTask" Executable="OrbiBar.exe" EntryPoint="Windows.FullTrustApplication">
+          <desktop:StartupTask TaskId="OrbiBarStartup" Enabled="true" DisplayName="OrbiBar" />
         </desktop:Extension>
       </Extensions>
     </Application>

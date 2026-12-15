@@ -15,7 +15,7 @@ function updateAdblockUi(enabled, blockedCount) {
     ? count > 0
       ? `Active · ${count} ads blocked`
       : 'Active via Web Browsing Mode'
-    : 'Turn on Web Browsing Mode in Rustamic';
+    : 'Turn on Web Browsing Mode in OrbiBar';
 }
 
 let busy = false;
@@ -86,7 +86,7 @@ async function checkConnection(isManual) {
 
   if (isManual) {
     btn.classList.add(connected ? 'is-confirmed' : 'is-failed');
-    btnLabel.textContent = connected ? '\u2713 Connected' : 'Rustamic not running';
+    btnLabel.textContent = connected ? '\u2713 Connected' : 'OrbiBar not running';
     confirmTimer = setTimeout(() => {
       btn.classList.remove('is-confirmed', 'is-failed');
       btnLabel.textContent = 'Reconnect';

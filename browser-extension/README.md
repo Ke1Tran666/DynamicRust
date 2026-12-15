@@ -1,6 +1,6 @@
-# Rustamic Media Bridge (Manifest V3)
+# OrbiBar Media Bridge (Manifest V3)
 
-Optional lightweight browser extension (pure Vanilla JS) that enables real-time **Shuffle**, **Repeat / Loop**, **Like / Favorite**, and **Web Browsing Mode YouTube AdBlock** syncing from Rustamic for:
+Optional lightweight browser extension (pure Vanilla JS) that enables real-time **Shuffle**, **Repeat / Loop**, **Like / Favorite**, and **Web Browsing Mode YouTube AdBlock** syncing from OrbiBar for:
 
 - **YouTube** (`www.youtube.com`) — media sync + automatic ad blocking & instant ad skipping when **Web Browsing Mode → YT AdBlock** is enabled
 - **YouTube Music** (`music.youtube.com`) — media sync + automatic ad blocking

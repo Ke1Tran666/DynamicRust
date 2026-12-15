@@ -212,7 +212,7 @@ pub struct Strings {
 }
 
 const EN: Strings = Strings {
-    app_name: "Rustamic",
+    app_name: "OrbiBar",
     mute: "Mute",
     source_media: "MEDIA",
     source_fallback: "YOUTUBE / MEDIA",
@@ -221,7 +221,7 @@ const EN: Strings = Strings {
     playing_windows: "Playing on Windows",
     ready_sub: "Open YouTube, Spotify, or Edge to auto-connect",
 
-    studio_title: "Rustamic Studio",
+    studio_title: "OrbiBar Studio",
     tab_engine: "Engine & Font",
     tab_glass: "Liquid Glass",
     tab_island: "Island Behavior",
@@ -385,11 +385,11 @@ const EN: Strings = Strings {
     ghost_mode_title: "Ghost Mode (Capture Hide)",
     ghost_mode_sub: "Hide Island from OBS, Discord share & screenshots",
     startup_title: "Start with Windows",
-    startup_sub: "Launch Rustamic automatically on login",
+    startup_sub: "Launch OrbiBar automatically on login",
     audio_output_title: "Audio Output",
     audio_no_devices: "No output devices found",
     reset_title: "Reset All Settings",
-    reset_sub: "Restore default Rustamic configuration",
+    reset_sub: "Restore default OrbiBar configuration",
     reset_btn: "Reset",
 
     tray_toggle: "Show / Hide",
@@ -398,7 +398,7 @@ const EN: Strings = Strings {
 };
 
 const VI: Strings = Strings {
-    app_name: "Rustamic",
+    app_name: "OrbiBar",
     mute: "Tắt tiếng",
     source_media: "NHẠC",
     source_fallback: "YOUTUBE / NHẠC",
@@ -407,7 +407,7 @@ const VI: Strings = Strings {
     playing_windows: "Đang phát trên Windows",
     ready_sub: "Mở YouTube, Spotify hoặc Edge để tự kết nối",
 
-    studio_title: "Rustamic Studio",
+    studio_title: "OrbiBar Studio",
     tab_engine: "Hiệu năng & Font",
     tab_glass: "Kính lỏng",
     tab_island: "Hành vi Island",
@@ -571,11 +571,11 @@ const VI: Strings = Strings {
     ghost_mode_title: "Chế độ Ẩn danh (Ghost)",
     ghost_mode_sub: "Ẩn Island khỏi chia sẻ màn hình, OBS & ảnh chụp",
     startup_title: "Khởi động cùng Windows",
-    startup_sub: "Tự động mở Rustamic khi bật máy",
+    startup_sub: "Tự động mở OrbiBar khi bật máy",
     audio_output_title: "Thiết bị phát âm thanh",
     audio_no_devices: "Không tìm thấy loa / tai nghe",
     reset_title: "Khôi phục mặc định",
-    reset_sub: "Đưa toàn bộ cài đặt Rustamic về ban đầu",
+    reset_sub: "Đưa toàn bộ cài đặt OrbiBar về ban đầu",
     reset_btn: "Đặt lại",
 
     tray_toggle: "Hiện / Ẩn",
@@ -584,7 +584,7 @@ const VI: Strings = Strings {
 };
 
 const ZH: Strings = Strings {
-    app_name: "Rustamic",
+    app_name: "OrbiBar",
     mute: "静音",
     source_media: "媒体",
     source_fallback: "YOUTUBE / 媒体",
@@ -593,7 +593,7 @@ const ZH: Strings = Strings {
     playing_windows: "正在 Windows 上播放",
     ready_sub: "打开 YouTube、Spotify 或 Edge 自动连接",
 
-    studio_title: "Rustamic 设置",
+    studio_title: "OrbiBar 设置",
     tab_engine: "性能与字体",
     tab_glass: "液态玻璃",
     tab_island: "灵动岛设置",
@@ -757,11 +757,11 @@ const ZH: Strings = Strings {
     ghost_mode_title: "隐身防录屏模式",
     ghost_mode_sub: "在录屏、共享屏幕和截图中隐藏灵动岛",
     startup_title: "开机自动启动",
-    startup_sub: "登录 Windows 时自动运行 Rustamic",
+    startup_sub: "登录 Windows 时自动运行 OrbiBar",
     audio_output_title: "音频输出设备",
     audio_no_devices: "未找到音频输出设备",
     reset_title: "恢复默认设置",
-    reset_sub: "将所有 Rustamic 设置恢复为默认",
+    reset_sub: "将所有 OrbiBar 设置恢复为默认",
     reset_btn: "重置",
 
     tray_toggle: "显示 / 隐藏",

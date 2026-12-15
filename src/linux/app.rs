@@ -742,7 +742,7 @@ extern "C" fn handle_posix_signal(_sig: libc::c_int) {
 
 pub fn run() {
     let Some(_lock) = SingleInstanceLock::acquire() else {
-        eprintln!("Rustamic is already running.");
+        eprintln!("OrbiBar is already running.");
         return;
     };
 
@@ -761,7 +761,7 @@ pub fn run() {
     }
 
     if let Err(err) = x11_backend::run_x11() {
-        eprintln!("Rustamic Linux error: {err}");
+        eprintln!("OrbiBar Linux error: {err}");
     }
 }
 
@@ -1961,7 +1961,7 @@ mod x11_backend {
             win,
             AtomEnum::WM_NAME,
             AtomEnum::STRING,
-            b"Rustamic",
+            b"OrbiBar",
         );
 
         let gc = conn.generate_id().map_err(|e| e.to_string())?;

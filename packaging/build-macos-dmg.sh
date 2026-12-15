@@ -5,9 +5,9 @@ TAG="${1:-v1.6.1}"
 VERSION="${TAG#v}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST="${ROOT}/dist-macos"
-APP="${DIST}/Rustamic.app"
+APP="${DIST}/OrbiBar.app"
 DMG_STAGE="${DIST}/dmg-stage"
-OUT_DMG="${ROOT}/Rustamic-${TAG}-macos-universal.dmg"
+OUT_DMG="${ROOT}/OrbiBar-${TAG}-macos-universal.dmg"
 
 rm -rf "${DIST}"
 mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Resources" "${DMG_STAGE}"
@@ -19,8 +19,8 @@ cargo build --release --target x86_64-apple-darwin
 lipo -create \
   "${ROOT}/target/aarch64-apple-darwin/release/dynamic-rust" \
   "${ROOT}/target/x86_64-apple-darwin/release/dynamic-rust" \
-  -output "${APP}/Contents/MacOS/Rustamic"
-chmod +x "${APP}/Contents/MacOS/Rustamic"
+  -output "${APP}/Contents/MacOS/OrbiBar"
+chmod +x "${APP}/Contents/MacOS/OrbiBar"
 
 # 2. Generate AppIcon.icns from icons/icon.png
 ICONSET="${DIST}/AppIcon.iconset"
@@ -33,7 +33,7 @@ for sz in 16 32 128 256 512; do
 done
 iconutil -c icns "${ICONSET}" -o "${APP}/Contents/Resources/AppIcon.icns"
 
-# 3. Write Info.plist (LSUIElement = true keeps Rustamic out of Dock)
+# 3. Write Info.plist (LSUIElement = true keeps OrbiBar out of Dock)
 cat > "${APP}/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -42,17 +42,17 @@ cat > "${APP}/Contents/Info.plist" <<EOF
   <key>CFBundleDevelopmentRegion</key>
   <string>en</string>
   <key>CFBundleExecutable</key>
-  <string>Rustamic</string>
+  <string>OrbiBar</string>
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
   <key>CFBundleIdentifier</key>
-  <string>com.andrewqng.rustamic</string>
+  <string>com.orbibar.app</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
-  <string>Rustamic</string>
+  <string>OrbiBar</string>
   <key>CFBundleDisplayName</key>
-  <string>Rustamic</string>
+  <string>OrbiBar</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
@@ -66,7 +66,7 @@ cat > "${APP}/Contents/Info.plist" <<EOF
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>NSAppleEventsUsageDescription</key>
-  <string>Rustamic uses Apple Events to read Now Playing track metadata and control Spotify, Apple Music, and browser music tabs.</string>
+  <string>OrbiBar uses Apple Events to read Now Playing track metadata and control Spotify, Apple Music, and browser music tabs.</string>
 </dict>
 </plist>
 EOF
@@ -78,6 +78,6 @@ codesign --force --deep --sign - "${APP}"
 cp -R "${APP}" "${DMG_STAGE}/"
 ln -s /Applications "${DMG_STAGE}/Applications"
 rm -f "${OUT_DMG}"
-hdiutil create -volname "Rustamic ${TAG}" -srcfolder "${DMG_STAGE}" -ov -format UDZO "${OUT_DMG}"
+hdiutil create -volname "OrbiBar ${TAG}" -srcfolder "${DMG_STAGE}" -ov -format UDZO "${OUT_DMG}"
 
 echo "Built macOS Universal DMG: ${OUT_DMG}"

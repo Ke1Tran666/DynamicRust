@@ -37,29 +37,29 @@ jobs:
         shell: pwsh
         run: |
           $tag = if ($env:GITHUB_REF_NAME -like "v*") { $env:GITHUB_REF_NAME } else { "latest" }
-          Copy-Item "target\release\dynamic-rust.exe" "DynamicRust-$tag-windows-x64.exe"
+          Copy-Item "target\release\dynamic-rust.exe" "OrbiBar-$tag-windows-x64.exe"
 
       - name: Build Microsoft Store MSIX
         shell: pwsh
         run: |
           $ver = if ($env:GITHUB_REF_NAME -match '^v(\d+)\.(\d+)\.(\d+)') { "$($Matches[1]).$($Matches[2]).$($Matches[3]).0" } else { "1.0.0.0" }
           ./packaging/build-msix.ps1 -Version $ver -SkipBuild
-          Copy-Item "dist/Rustamic_$($ver)_x64.msix" "Rustamic-$($ver)-x64.msix"
+          Copy-Item "dist/OrbiBar_$($ver)_x64.msix" "OrbiBar-$($ver)-x64.msix"
 
       - name: Package optional Browser Extension zip
         shell: pwsh
         run: |
           $tag = if ($env:GITHUB_REF_NAME -like "v*") { $env:GITHUB_REF_NAME } else { "latest" }
-          Compress-Archive -Path "browser-extension\*" -DestinationPath "Rustamic-Browser-Extension-$tag.zip" -Force
+          Compress-Archive -Path "browser-extension\*" -DestinationPath "OrbiBar-Browser-Extension-$tag.zip" -Force
 
       - name: Upload Windows release artifacts
         uses: actions/upload-artifact@v4
         with:
           name: release-windows
           path: |
-            DynamicRust-*-windows-x64.exe
-            Rustamic-*-x64.msix
-            Rustamic-Browser-Extension-*.zip
+            OrbiBar-*-windows-x64.exe
+            OrbiBar-*-x64.msix
+            OrbiBar-Browser-Extension-*.zip
 
   build-linux:
     runs-on: ubuntu-latest
@@ -81,15 +81,15 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME:-latest}"
           mkdir -p dist-linux
-          cp target/release/dynamic-rust dist-linux/rustamic
-          chmod +x dist-linux/rustamic
-          tar -czf "Rustamic-${TAG}-linux-x86_64.tar.gz" -C dist-linux rustamic
+          cp target/release/dynamic-rust dist-linux/orbibar
+          chmod +x dist-linux/orbibar
+          tar -czf "OrbiBar-${TAG}-linux-x86_64.tar.gz" -C dist-linux orbibar
 
       - name: Upload Linux release artifact
         uses: actions/upload-artifact@v4
         with:
           name: release-linux
-          path: Rustamic-*-linux-x86_64.tar.gz
+          path: OrbiBar-*-linux-x86_64.tar.gz
 
   build-macos:
     runs-on: macos-15
@@ -116,7 +116,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: release-macos
-          path: Rustamic-*-macos-universal.dmg
+          path: OrbiBar-*-macos-universal.dmg
 
   publish-release:
     if: startsWith(github.ref, 'refs/tags/v')

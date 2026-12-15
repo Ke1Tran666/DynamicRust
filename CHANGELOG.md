@@ -4,6 +4,21 @@ All notable changes in this custom fork of **DynamicRust** (based on upstream **
 
 > For upstream history prior to `v1.7.2`, see [AndrewQng/DynamicRust CHANGELOG.md](https://github.com/AndrewQng/DynamicRust/blob/main/CHANGELOG.md).
 
+## [v2.0.0.0] - 2026-12-15
+
+### Added
+- **OrbiBar Brand Identity & Liquid Glass Icon Set (`icons/`, `browser-extension/icons/`)**:
+  - Rebranded display name, window titles, tray tooltips, Studio UI (`EN` / `VI` / `中文`), browser extension (`OrbiBar Media Bridge`), and release packages across Windows, macOS, and Linux to **OrbiBar**.
+  - Replaced legacy icons with a new transparent `1024×1024` Liquid Glass squircle icon (`icons/icon.png`), multi-resolution Windows `icons/icon.ico` (`16–256px`), and matching browser extension icons (`16/32/48/128px`).
+- **Microsoft Store-Ready MSIX Packaging & WinRT `StartupTask` (`src/system.rs`, `packaging/msix/AppxManifest.xml`, `packaging/build-msix.ps1`, `.github/workflows/release.yml`)**:
+  - Added MSIX runtime detection (`is_msix_packaged`) and WinRT `StartupTask` integration (`TaskId="OrbiBarStartup"`) on a dedicated MTA thread so Store-packaged builds manage login startup without touching `HKCU\...\Run`, while portable `.exe` builds retain Registry startup with automatic legacy `Rustamic` cleanup.
+  - Updated `AppxManifest.xml`, `build-msix.ps1` (with `-Publisher` override support), `build-macos-dmg.sh`, and GitHub Actions release artifacts to `OrbiBar`.
+- **Complete Privacy Policy & Bilingual README Refresh (`PRIVACY.md`, `README.md`, `README.vi.md`)**:
+  - Expanded `PRIVACY.md` to transparently cover Live Synced Lyrics, Spotify OAuth 2.0 PKCE, built-in Windows VPN (VPNGate), localhost Browser Bridge (`127.0.0.1:27184`), and local-only processing.
+  - Rewrote `README.md` and `README.vi.md` for **OrbiBar v2.0.0.0** while preserving full GPL-3.0 upstream attribution (`LICENSE`, `NOTICE`).
+
+---
+
 ## [v1.7.3.1] - 2026-12-15
 
 ### Added

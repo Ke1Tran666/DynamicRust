@@ -38,7 +38,7 @@ impl RustamicSni {
 
     #[zbus(property)]
     fn title(&self) -> &str {
-        "Rustamic"
+        "OrbiBar"
     }
 
     #[zbus(property)]
