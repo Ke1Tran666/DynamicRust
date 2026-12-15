@@ -1,7 +1,7 @@
 use crate::audio::{AudioDevice, VolumeState};
 use crate::config::AppConfig;
 use crate::i18n::{self, Lang};
-use crate::lyrics::{LyricStatus, TrackLyrics};
+use crate::lyrics::{LyricStatus, SyncConfidence, TrackLyrics};
 use crate::media::{MediaCommand, MediaInfo};
 use crate::notifications::NotifBanner;
 use crate::perf::HardwareProfile;
@@ -178,6 +178,7 @@ pub enum WidgetAction {
     SetLyricsTransition(&'static str),
     ToggleAutoBtLyricsOffset,
     NudgeSongLyricOffset(f32),
+    SyncToLyricLine(usize),
     ResetSongLyricOffset,
     SetVisualizerStyle(&'static str),
     SetProgressStyle(&'static str),
@@ -204,6 +205,8 @@ pub enum WidgetAction {
     TogglePrivacyDots,
     ToggleNotifications,
     ToggleHideNativeNotifications,
+    ToggleHideNativeVolumeFlyout,
+    ToggleHideNativeBrightnessFlyout,
     OpenNotif,
     DismissNotif,
     NotifOpenItem(usize),
@@ -753,13 +756,39 @@ impl UiState {
             .clamp(-60.0, 60.0)
     }
 
-    pub fn effective_lyrics_offset(&self) -> f64 {
-        let base = if self.config.auto_bt_lyrics_offset && self.is_bluetooth_output_active() {
+    pub fn base_lyrics_offset(&self) -> f64 {
+        if self.config.auto_bt_lyrics_offset && self.is_bluetooth_output_active() {
             self.config.lyrics_bt_offset_secs as f64
         } else {
             self.config.lyrics_offset_secs as f64
+        }
+    }
+
+    pub fn effective_lyrics_offset(&self) -> f64 {
+        self.base_lyrics_offset() + self.current_song_offset() as f64
+    }
+
+    fn set_active_song_offset(&mut self, value: f32) -> bool {
+        let Some(key) = self.active_song_offset_key() else {
+            return false;
         };
-        base + self.current_song_offset() as f64
+        let rounded = (value * 10.0).round() / 10.0;
+        let clamped = rounded.clamp(-60.0, 60.0);
+        if clamped.abs() < 0.05 {
+            self.config.song_lyrics_offsets.remove(&key);
+        } else {
+            if !self.config.song_lyrics_offsets.contains_key(&key)
+                && self.config.song_lyrics_offsets.len() >= 200
+            {
+                if let Some(first_k) = self.config.song_lyrics_offsets.keys().next().cloned() {
+                    self.config.song_lyrics_offsets.remove(&first_k);
+                }
+            }
+            self.config.song_lyrics_offsets.insert(key, clamped);
+        }
+        self.sync_active_lyric(Instant::now(), 0.0);
+        self.dirty = true;
+        true
     }
 
     pub fn show_system_hud(&self) -> bool {
@@ -1098,6 +1127,15 @@ impl UiState {
 
     #[inline]
     fn track_key_matches(&self) -> bool {
+        let active_vid = self
+            .media
+            .browser_tab_hint
+            .as_ref()
+            .and_then(|h| h.video_id.as_deref())
+            .filter(|v| v.len() == 11);
+        if active_vid.is_some() && self.lyrics.video_id.as_deref() != active_vid {
+            return false;
+        }
         let t = self.media.title.trim().as_bytes();
         let a = self.media.artist.trim().as_bytes();
         let tk = self.lyrics.track_key.as_bytes();
@@ -1895,9 +1933,18 @@ impl UiState {
     }
 
     pub fn on_media_update(&mut self, mut media: MediaInfo) {
-        let track_changed =
-            media.title.trim() != self.media.title.trim()
-                || media.artist.trim() != self.media.artist.trim();
+        let new_vid = media
+            .browser_tab_hint
+            .as_ref()
+            .and_then(|h| h.video_id.as_deref());
+        let old_vid = self
+            .media
+            .browser_tab_hint
+            .as_ref()
+            .and_then(|h| h.video_id.as_deref());
+        let track_changed = media.title.trim() != self.media.title.trim()
+            || media.artist.trim() != self.media.artist.trim()
+            || (new_vid.is_some() && old_vid.is_some() && new_vid != old_vid);
         let seek_locked = self
             .seek_hold_until
             .map(|t| Instant::now() < t)
@@ -2242,31 +2289,24 @@ impl UiState {
                     effects.push(UiEffect::SaveConfig);
                 }
                 WidgetAction::NudgeSongLyricOffset(delta) => {
-                    if let Some(key) = self.active_song_offset_key() {
-                        let cur = self
-                            .config
-                            .song_lyrics_offsets
-                            .get(&key)
-                            .copied()
-                            .unwrap_or(0.0);
-                        let next = ((cur + delta) * 10.0).round() / 10.0;
-                        let clamped = next.clamp(-60.0, 60.0);
-                        if clamped.abs() < 0.05 {
-                            self.config.song_lyrics_offsets.remove(&key);
-                        } else {
-                            if !self.config.song_lyrics_offsets.contains_key(&key)
-                                && self.config.song_lyrics_offsets.len() >= 200
-                            {
-                                if let Some(first_k) =
-                                    self.config.song_lyrics_offsets.keys().next().cloned()
-                                {
-                                    self.config.song_lyrics_offsets.remove(&first_k);
-                                }
-                            }
-                            self.config.song_lyrics_offsets.insert(key, clamped);
-                        }
-                        self.sync_active_lyric(Instant::now(), 0.0);
+                    let cur = self.current_song_offset();
+                    if self.set_active_song_offset(cur + delta) {
                         effects.push(UiEffect::SaveConfig);
+                    }
+                }
+                WidgetAction::SyncToLyricLine(target_idx) => {
+                    if let Some(line) = self.lyrics.lines.get(target_idx) {
+                        if !line.text.trim().is_empty() {
+                            // Solve for song_offset so `display_pos_secs - (base + song_offset) == line.time_secs + 0.05`
+                            let needed = (self.display_pos_secs
+                                - line.time_secs
+                                - crate::lyrics::BASE_LYRIC_DELAY_SECS
+                                - self.base_lyrics_offset()
+                                - 0.05) as f32;
+                            if self.set_active_song_offset(needed) {
+                                effects.push(UiEffect::SaveConfig);
+                            }
+                        }
                     }
                 }
                 WidgetAction::ResetSongLyricOffset => {
@@ -2317,6 +2357,15 @@ impl UiState {
                 }
                 WidgetAction::ToggleSystemHuds => {
                     self.config.show_system_huds = !self.config.show_system_huds;
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::ToggleHideNativeVolumeFlyout => {
+                    self.config.hide_native_volume_flyout = !self.config.hide_native_volume_flyout;
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::ToggleHideNativeBrightnessFlyout => {
+                    self.config.hide_native_brightness_flyout =
+                        !self.config.hide_native_brightness_flyout;
                     effects.push(UiEffect::SaveConfig);
                 }
                 WidgetAction::ToggleLockPosition => {
@@ -2646,9 +2695,20 @@ impl UiState {
                             | WidgetAction::FocusAdjustSecs(_)
                     ) && w.rect.contains(self.mouse_x, self.mouse_y)
                 });
+            let over_lyrics_stage = self.expanded_panel == ExpandedPanel::Media
+                && self.has_expanded_lyrics()
+                && self
+                    .lyrics_stage_rect
+                    .is_some_and(|r| r.contains(self.mouse_x, self.mouse_y));
             if over_volume {
                 let step = if delta > 0 { 4 } else { -4 };
                 effects.push(UiEffect::AdjustVolume(step));
+            } else if over_lyrics_stage && delta != 0 {
+                let step = if delta > 0 { 0.5 } else { -0.5 };
+                let cur = self.current_song_offset();
+                if self.set_active_song_offset(cur + step) {
+                    effects.push(UiEffect::SaveConfig);
+                }
             } else if over_media_switch && delta != 0 {
                 let step = if delta < 0 { 1 } else { -1 };
                 effects.push(UiEffect::MediaCmd(MediaCommand::SwitchSession(step)));
@@ -3370,6 +3430,32 @@ impl UiState {
                 intro_label,
                 find_next_ne(next_start, 0),
             )
+        }
+    }
+
+    /// Resolves `(prev_idx, next_idx)` non-empty lyric indices around active playback time
+    /// so clicking the previous or next line in the expanded lyrics stage snaps sync in 1 click!
+    fn resolve_lyric_neighbor_indices(&self) -> (Option<usize>, Option<usize>) {
+        let lines = &self.lyrics.lines;
+        let find_prev = |from: usize| -> Option<usize> {
+            (0..from).rev().find(|&i| !lines[i].text.trim().is_empty())
+        };
+        let find_next = |from_inclusive: usize| -> Option<usize> {
+            for (i, l) in lines.iter().enumerate().skip(from_inclusive) {
+                if !l.text.trim().is_empty() {
+                    return Some(i);
+                }
+            }
+            None
+        };
+        if let Some(idx) = self.lyric_line_idx {
+            (find_prev(idx), find_next(idx + 1))
+        } else {
+            let total_delay =
+                crate::lyrics::BASE_LYRIC_DELAY_SECS + self.effective_lyrics_offset();
+            let next_start = lines
+                .partition_point(|l| l.time_secs <= (self.display_pos_secs - total_delay).max(0.0));
+            (find_prev(next_start), find_next(next_start))
         }
     }
 
@@ -7557,8 +7643,6 @@ impl UiState {
             }
             r.pop_rect_clip();
 
-            // Per-song quick lyric sync nudge pill: invisible unless hovering the lyrics box
-            // (or showing a tiny saved offset readout when non-zero for an MV!)
             let stage_rect = RectF {
                 x: stage_x,
                 y: stage_y,
@@ -7568,30 +7652,131 @@ impl UiState {
             self.lyrics_stage_rect = Some(stage_rect);
             let song_off = self.current_song_offset();
             let stage_hov = stage_rect.contains(self.mouse_x, self.mouse_y);
+
+            // Tap-to-Sync: clicking the previous or next lyric row snaps per-song offset in 1 click!
+            if self.lyric_is_real && stage_hov {
+                let (prev_idx, next_idx) = self.resolve_lyric_neighbor_indices();
+                let toolbar_y_lim = stage_y + 24.0;
+                if let Some(pidx) = prev_idx {
+                    if !self.exp_lyr_prev.lines.is_empty() {
+                        let pr = RectF {
+                            x: tx,
+                            y: prev_y.max(stage_y + 2.0 * s),
+                            w: tw,
+                            h: prev_h,
+                        };
+                        if pr.contains(self.mouse_x, self.mouse_y) && self.mouse_y >= toolbar_y_lim
+                        {
+                            r.fill_rounded_rect(
+                                pr.x - 4.0,
+                                pr.y - 1.0,
+                                pr.w + 8.0,
+                                pr.h + 2.0,
+                                6.0,
+                                Rgba::new(1.0, 1.0, 1.0, 0.08),
+                            );
+                        }
+                        self.widgets.push(HitItem {
+                            rect: pr,
+                            action: WidgetAction::SyncToLyricLine(pidx),
+                        });
+                    }
+                }
+                if let Some(nidx) = next_idx {
+                    if !self.exp_lyr_next.lines.is_empty() {
+                        let nr = RectF {
+                            x: tx,
+                            y: next_y,
+                            w: tw,
+                            h: next_h.min((stage_y + stage_h - next_y - 2.0 * s).max(12.0)),
+                        };
+                        if nr.contains(self.mouse_x, self.mouse_y) {
+                            r.fill_rounded_rect(
+                                nr.x - 4.0,
+                                nr.y - 1.0,
+                                nr.w + 8.0,
+                                nr.h + 2.0,
+                                6.0,
+                                Rgba::new(1.0, 1.0, 1.0, 0.08),
+                            );
+                        }
+                        self.widgets.push(HitItem {
+                            rect: nr,
+                            action: WidgetAction::SyncToLyricLine(nidx),
+                        });
+                    }
+                }
+            }
+
+            // Per-song quick lyric sync nudge pill: invisible unless hovering the lyrics box
+            // (or showing a tiny saved offset / uncertain sync badge when idle!)
             if stage_hov {
                 let bh = 18.0;
                 let by = stage_y + 5.0;
-                let minus_rect = RectF {
-                    x: stage_x + stage_w - 86.0,
+                let m2_rect = RectF {
+                    x: stage_x + stage_w - 134.0,
                     y: by,
                     w: 22.0,
                     h: bh,
                 };
-                let val_rect = RectF {
-                    x: stage_x + stage_w - 62.0,
-                    y: by,
-                    w: 36.0,
-                    h: bh,
-                };
-                let plus_rect = RectF {
-                    x: stage_x + stage_w - 24.0,
+                let minus_rect = RectF {
+                    x: stage_x + stage_w - 110.0,
                     y: by,
                     w: 20.0,
                     h: bh,
                 };
+                let val_rect = RectF {
+                    x: stage_x + stage_w - 88.0,
+                    y: by,
+                    w: 38.0,
+                    h: bh,
+                };
+                let plus_rect = RectF {
+                    x: stage_x + stage_w - 48.0,
+                    y: by,
+                    w: 20.0,
+                    h: bh,
+                };
+                let p2_rect = RectF {
+                    x: stage_x + stage_w - 26.0,
+                    y: by,
+                    w: 22.0,
+                    h: bh,
+                };
+                let m2_hov = m2_rect.contains(self.mouse_x, self.mouse_y);
                 let m_hov = minus_rect.contains(self.mouse_x, self.mouse_y);
                 let v_hov = val_rect.contains(self.mouse_x, self.mouse_y);
                 let p_hov = plus_rect.contains(self.mouse_x, self.mouse_y);
+                let p2_hov = p2_rect.contains(self.mouse_x, self.mouse_y);
+
+                r.draw_glass_pill_btn(
+                    m2_rect.x,
+                    m2_rect.y,
+                    m2_rect.w,
+                    m2_rect.h,
+                    9.0,
+                    m2_hov,
+                    false,
+                    accent,
+                );
+                r.draw_text(
+                    "-2",
+                    m2_rect.x,
+                    m2_rect.y,
+                    m2_rect.w,
+                    m2_rect.h,
+                    family,
+                    9.0 * fscale,
+                    700,
+                    Rgba::new(1.0, 1.0, 1.0, 0.90),
+                    TextAlign::Center,
+                    crisp,
+                );
+                self.widgets.push(HitItem {
+                    rect: m2_rect,
+                    action: WidgetAction::NudgeSongLyricOffset(-2.0),
+                });
+
                 r.draw_glass_pill_btn(
                     minus_rect.x,
                     minus_rect.y,
@@ -7684,6 +7869,34 @@ impl UiState {
                     rect: plus_rect,
                     action: WidgetAction::NudgeSongLyricOffset(0.5),
                 });
+
+                r.draw_glass_pill_btn(
+                    p2_rect.x,
+                    p2_rect.y,
+                    p2_rect.w,
+                    p2_rect.h,
+                    9.0,
+                    p2_hov,
+                    false,
+                    accent,
+                );
+                r.draw_text(
+                    "+2",
+                    p2_rect.x,
+                    p2_rect.y,
+                    p2_rect.w,
+                    p2_rect.h,
+                    family,
+                    9.0 * fscale,
+                    700,
+                    Rgba::new(1.0, 1.0, 1.0, 0.90),
+                    TextAlign::Center,
+                    crisp,
+                );
+                self.widgets.push(HitItem {
+                    rect: p2_rect,
+                    action: WidgetAction::NudgeSongLyricOffset(2.0),
+                });
             } else if song_off.abs() >= 0.05 {
                 let tag_rect = RectF {
                     x: stage_x + stage_w - 44.0,
@@ -7709,6 +7922,34 @@ impl UiState {
                     9.0 * fscale,
                     700,
                     accent.with_alpha(0.90),
+                    TextAlign::Center,
+                    crisp,
+                );
+            } else if self.lyrics.confidence == SyncConfidence::Uncertain {
+                let tag_rect = RectF {
+                    x: stage_x + stage_w - 48.0,
+                    y: stage_y + 5.0,
+                    w: 42.0,
+                    h: 16.0,
+                };
+                r.fill_rounded_rect(
+                    tag_rect.x,
+                    tag_rect.y,
+                    tag_rect.w,
+                    tag_rect.h,
+                    8.0,
+                    Rgba::new(0.96, 0.68, 0.18, 0.18),
+                );
+                r.draw_text(
+                    "~sync",
+                    tag_rect.x,
+                    tag_rect.y,
+                    tag_rect.w,
+                    tag_rect.h,
+                    family,
+                    8.5 * fscale,
+                    700,
+                    Rgba::new(0.99, 0.78, 0.32, 0.92),
                     TextAlign::Center,
                     crisp,
                 );
@@ -9860,6 +10101,44 @@ impl UiState {
                     tr.sys_huds_sub,
                     sys_huds,
                     WidgetAction::ToggleSystemHuds,
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
+                let hide_vol_flyout = self.config.hide_native_volume_flyout;
+                y = self.draw_toggle_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.hide_native_vol_title,
+                    tr.hide_native_vol_sub,
+                    hide_vol_flyout,
+                    WidgetAction::ToggleHideNativeVolumeFlyout,
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
+                let hide_bright_flyout = self.config.hide_native_brightness_flyout;
+                y = self.draw_toggle_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.hide_native_bright_title,
+                    tr.hide_native_bright_sub,
+                    hide_bright_flyout,
+                    WidgetAction::ToggleHideNativeBrightnessFlyout,
                     accent,
                     family,
                     fscale,
@@ -12688,5 +12967,82 @@ mod tests {
         assert_eq!(ui.expanded_panel, ExpandedPanel::Focus);
         assert_eq!(ui.focus_total_secs, 750);
         assert!(eff_w.iter().any(|e| matches!(e, UiEffect::SaveConfig)));
+    }
+
+    #[test]
+    fn lyrics_video_id_isolation_tap_to_sync_and_wheel_nudge() {
+        let hw = HardwareProfile {
+            detected_refresh_hz: 144,
+            effective_fps_target: 144,
+            effective_hit_test_hz: 60,
+            cpu_cores: 8,
+            total_ram_gb: 16.0,
+            app_ram_mb: 12.0,
+        };
+        let mut ui = UiState::new(AppConfig::default(), hw);
+        ui.config.show_lyrics = true;
+        ui.expanded = true;
+        ui.expanded_panel = ExpandedPanel::Media;
+
+        // Play Video A of "Tìm Em"
+        let m1 = MediaInfo {
+            has_session: true,
+            is_playing: true,
+            title: "Tìm Em".into(),
+            artist: "Hồ Quang Hiếu".into(),
+            duration_secs: 240.0,
+            position_secs: 30.0,
+            has_valid_position: true,
+            browser_tab_hint: Some(crate::notifications::BrowserTabHint {
+                video_id: Some("VideoAAAAAA".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        ui.on_media_update(m1);
+
+        ui.on_lyrics_update(TrackLyrics {
+            track_key: "Tìm Em|Hồ Quang Hiếu".into(),
+            video_id: Some("VideoAAAAAA".into()),
+            status: LyricStatus::Ready,
+            duration_secs: Some(240.0),
+            confidence: SyncConfidence::Uncertain,
+            lines: vec![
+                crate::lyrics::LyricLine { time_secs: 10.0, text: "Câu một".into() },
+                crate::lyrics::LyricLine { time_secs: 25.0, text: "Câu hai".into() },
+                crate::lyrics::LyricLine { time_secs: 45.0, text: "Câu ba".into() },
+            ],
+        });
+        assert!(ui.has_expanded_lyrics());
+        assert_eq!(ui.lyric_line_idx, Some(1)); // at 30s -> "Câu hai"
+
+        // Tap-to-Sync onto line 0 ("Câu một" at 10.0s) while song is at 30.0s -> offset = +19.95s -> rounded +20.0s
+        ui.widgets.push(HitItem {
+            rect: RectF { x: 20.0, y: 100.0, w: 200.0, h: 20.0 },
+            action: WidgetAction::SyncToLyricLine(0),
+        });
+        let (eff_sync, _) = ui.on_mouse_down(50.0, 110.0);
+        assert!(eff_sync.iter().any(|e| matches!(e, UiEffect::SaveConfig)));
+        assert!((ui.current_song_offset() - 20.0).abs() < 0.15);
+        assert_eq!(ui.lyric_line_idx, Some(0));
+
+        // Scroll wheel over lyrics stage nudges offset by +0.5s without leaving Media panel
+        ui.lyrics_stage_rect = Some(RectF { x: 10.0, y: 90.0, w: 300.0, h: 100.0 });
+        ui.mouse_x = 120.0;
+        ui.mouse_y = 140.0;
+        let eff_wheel = ui.on_wheel(120);
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Media);
+        assert!(eff_wheel.iter().any(|e| matches!(e, UiEffect::SaveConfig)));
+        assert!((ui.current_song_offset() - 20.5).abs() < 0.15);
+
+        // Switching to Video B with the EXACT same title/artist must NOT reuse Video A's lyrics!
+        let mut m2 = ui.media.clone();
+        m2.browser_tab_hint = Some(crate::notifications::BrowserTabHint {
+            video_id: Some("VideoBBBBBB".into()),
+            ..Default::default()
+        });
+        ui.on_media_update(m2);
+        assert!(!ui.has_expanded_lyrics(), "Video B must not show Video A's lyrics");
+        assert_eq!(ui.current_song_offset(), 0.0, "Video B must have independent per-video offset");
     }
 }

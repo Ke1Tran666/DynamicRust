@@ -18,6 +18,7 @@ let cachedClientId = null;
 let lastIsPrimary = false;
 const tabStates = new Map();
 let tabStatesLoaded = false;
+const sentCaptionVids = new Set();
 
 function detectBrowserFamily() {
   const ua = (navigator.userAgent || '').toLowerCase();
@@ -99,13 +100,23 @@ async function syncYouTubeAdblock(enabled, broadcast = true) {
   }
 }
 
-async function ensureContentScriptAndPing(tabId) {
+async function ensureContentScriptAndPing(tabId, tabUrl = '') {
   try {
     await chrome.tabs.sendMessage(tabId, { type: 'rustamic-ping-state' });
   } catch {
-    // Tab was already open before extension install/reload — auto-inject content.js without needing F5!
+    // Tab was already open before extension install/reload — auto-inject scripts without needing F5!
     try {
       if (chrome.scripting?.executeScript) {
+        const u = String(tabUrl || '').toLowerCase();
+        if (u.includes('www.youtube.com/') || u.includes('music.youtube.com/')) {
+          await chrome.scripting
+            .executeScript({
+              target: { tabId },
+              files: ['yt-adblock-main.js'],
+              world: 'MAIN',
+            })
+            .catch(() => {});
+        }
         await chrome.scripting.executeScript({
           target: { tabId },
           files: ['content.js'],
@@ -135,7 +146,7 @@ async function pingAllMediaTabs() {
     await Promise.all(
       tabs
         .filter((t) => typeof t.id === 'number' && !t.discarded)
-        .map((t) => ensureContentScriptAndPing(t.id))
+        .map((t) => ensureContentScriptAndPing(t.id, t.url))
     );
   } catch {
     // Ignore tab query errors
@@ -442,7 +453,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
         u.includes('soundcloud.com/') ||
         u.includes('facebook.com/')
       ) {
-        void ensureContentScriptAndPing(tabId);
+        void ensureContentScriptAndPing(tabId, tab.url);
       }
     }
     return;
@@ -613,6 +624,41 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         isPrimary: lastIsPrimary,
         checkedAt: Date.now(),
       });
+      return;
+    }
+    if (msg?.type === 'rustamic-yt-captions' && msg.payload) {
+      const p = msg.payload;
+      const vid = typeof p.video_id === 'string' && p.video_id.length === 11 ? p.video_id : null;
+      const cues = Array.isArray(p.cues) ? p.cues.slice(0, 450) : [];
+      if (vid && cues.length >= 3) {
+        const key = `${vid}:${p.is_asr ? 'a' : 'm'}:${cues.length}`;
+        if (!sentCaptionVids.has(key)) {
+          try {
+            const res = await fetch(`${BRIDGE_BASE}/captions`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                video_id: vid,
+                is_asr: Boolean(p.is_asr),
+                lang: String(p.lang || ''),
+                cues,
+              }),
+              cache: 'no-store',
+              signal: AbortSignal.timeout(3000),
+            });
+            if (res.ok) {
+              sentCaptionVids.add(key);
+              if (sentCaptionVids.size > 32) {
+                const oldest = sentCaptionVids.values().next().value;
+                if (oldest) sentCaptionVids.delete(oldest);
+              }
+            }
+          } catch {
+            // Bridge temporarily unreachable
+          }
+        }
+      }
+      sendResponse({ ok: true });
       return;
     }
     if (msg?.type === 'rustamic-ad-blocked') {

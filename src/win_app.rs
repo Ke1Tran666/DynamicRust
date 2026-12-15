@@ -1,5 +1,5 @@
 ﻿use crate::{audio, config, i18n, lyrics, media, notifications, perf, system, tray};
-use crate::audio::{AudioDevice, AudioSpectrum, VolumeState};
+use crate::audio::{AudioDevice, AudioSpectrum, VolumeKeyAction, VolumeState};
 use crate::config::AppConfig;
 use crate::lyrics::LyricsController;
 use crate::media::{MediaCommand, MediaController};
@@ -7,14 +7,14 @@ use crate::notifications::{NotifWake, NotificationController};
 use crate::perf::{HighResTimer, PerfState};
 use crate::renderer::NativeRenderer;
 use std::cell::RefCell;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use crate::system::SystemController;
 use crate::tray::{TrayIcon, CMD_OPEN_STUDIO, CMD_QUIT, CMD_TOGGLE_VISIBLE};
 use crate::ui::{SystemHudKind, TaskbarPresence, UiEffect, UiState, BOTTOM_PAD, CANVAS_H, CANVAS_W};
 use crate::vpn::{self, VpnCommand, VpnController};
-use windows::core::{w, PCWSTR};
+use windows::core::{w, GUID, PCWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT,
     RECT, WPARAM,
@@ -28,6 +28,9 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::{
+    RegisterPowerSettingNotification, UnregisterPowerSettingNotification, POWERBROADCAST_SETTING,
+};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{CreateMutexW, INFINITE};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
@@ -41,31 +44,31 @@ use windows::Win32::UI::Input::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CAPITAL, VK_CONTROL,
-    VK_NUMLOCK, VK_SHIFT,
+    VK_NUMLOCK, VK_SHIFT, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    FindWindowExW, FindWindowW, ASFW_ANY,
+    AllowSetForegroundWindow, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    DispatchMessageW, FindWindowExW, FindWindowW, ASFW_ANY,
     GetClassNameW, GetCursorPos, GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowRect,
     IsWindow, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, MsgWaitForMultipleObjectsEx,
     PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
     SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos,
-    ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, EVENT_OBJECT_CREATE,
-    EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW,
-    EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MENUPOPUPEND, GWLP_HWNDPARENT,
-    GWL_EXSTYLE, GW_HWNDPREV,
-    HWND_TOPMOST, IDC_ARROW, MSG, MWMO_INPUTAVAILABLE, OBJID_WINDOW, PBT_APMPOWERSTATUSCHANGE,
-    PM_REMOVE, QS_ALLINPUT, SM_CXSCREEN,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING,
-    SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_COMMAND,
-    WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_ENDSESSION,
-    WM_INPUT,
-    WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER,
-    WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, CS_HREDRAW, CS_VREDRAW,
+    DEVICE_NOTIFY_WINDOW_HANDLE, EVENT_OBJECT_CREATE, EVENT_OBJECT_LOCATIONCHANGE,
+    EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MENUPOPUPEND, GWLP_HWNDPARENT, GWL_EXSTYLE, GW_HWNDPREV, HC_ACTION, HWND_TOPMOST,
+    IDC_ARROW, KBDLLHOOKSTRUCT, MSG, MWMO_INPUTAVAILABLE, OBJID_WINDOW, PBT_APMPOWERSTATUSCHANGE,
+    PBT_POWERSETTINGCHANGE, PM_REMOVE, QS_ALLINPUT,
+    SM_CXSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+    SWP_NOSENDCHANGING, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CAPTURECHANGED,
+    WM_CHAR, WM_COMMAND, WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_DROPFILES, WM_ENDSESSION, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WM_TIMER, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 #[cfg(target_pointer_width = "64")]
 use windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW;
@@ -83,6 +86,16 @@ const WM_APP_FOREGROUND_CHECK: u32 = WM_APP + 11;
 const WM_APP_SPOTIFY_AUTH: u32 = WM_APP + 12;
 const WM_APP_TASKBAR_PRESENCE: u32 = WM_APP + 13;
 const WM_APP_VPN: u32 = WM_APP + 14;
+const WM_APP_HIDE_HW_OSD: u32 = WM_APP + 15;
+
+/// Coalesces async `WM_APP_HIDE_HW_OSD` sweeps posted from `WM_POWERBROADCAST` so bursts of
+/// brightness/volume events never flood the UI message queue.
+static HIDE_HW_OSD_QUEUED: AtomicBool = AtomicBool::new(false);
+
+/// `GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS` (`{8ffee2c6-2d01-46be-adb9-398addc5b4ff}`) — fires
+/// `WM_POWERBROADCAST` (`PBT_POWERSETTINGCHANGE`) in <1ms whenever display brightness changes.
+const GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS: GUID =
+    GUID::from_u128(0x8ffee2c6_2d01_46be_adb9_398addc5b4ff);
 const WM_CONTEXTMENU: u32 = 0x007B;
 
 const SINGLE_INSTANCE_MUTEX_NAME: PCWSTR = w!("Local\\Rustamic_DynamicRust_SingleInstance_v1");
@@ -487,6 +500,7 @@ struct AppContext {
     num_lock_on: bool,
     ctrl_held: bool,
     has_laptop_lcd: bool,
+    brightness_power_event_ok: bool,
     last_brightness: Option<u8>,
     brightness_timer_on: bool,
     last_device_hud_at: Instant,
@@ -711,8 +725,12 @@ fn sync_timers(ctx: &mut AppContext) {
             }
         }
 
-        // 6. Laptop LCD brightness HUD monitor (ONLY on laptops with \\.\LCD + show_system_huds; 0 timers on desktops!)
-        let want_bright = ctx.has_laptop_lcd && ctx.ui.config.show_system_huds && ctx.visible;
+        // 6. Fallback laptop LCD brightness monitor (ONLY if PBT_POWERSETTINGCHANGE hasn't fired yet;
+        // once Windows pushes event-driven brightness broadcasts, 0 polling timers and 0 blocking \\.\LCD IOCTLs!)
+        let want_bright = ctx.has_laptop_lcd
+            && !ctx.brightness_power_event_ok
+            && ctx.ui.config.show_system_huds
+            && ctx.visible;
         if want_bright && !ctx.brightness_timer_on {
             let _ = SetTimer(ctx.hwnd, TIMER_BRIGHTNESS_ID, 450, None);
             ctx.brightness_timer_on = true;
@@ -1126,6 +1144,52 @@ fn set_hover_guard_ms(ctx: &mut AppContext, ms: u32) {
     }
 }
 
+fn sync_volume_flyout_suppression(ctx: &AppContext) {
+    let island_active = ctx.visible && !ctx.hidden_by_fullscreen;
+    let vol_active = island_active
+        && ctx.ui.config.show_volume_hud
+        && ctx.ui.config.hide_native_volume_flyout;
+    let bright_active = island_active
+        && ctx.ui.config.show_system_huds
+        && ctx.ui.config.hide_native_brightness_flyout;
+    audio::set_volume_key_intercept_active(vol_active);
+    notifications::sync_native_hardware_osd_active(vol_active, bright_active);
+}
+
+/// Ultra-fast `WH_KEYBOARD_LL` hook (<1µs) that intercepts `VK_VOLUME_UP/DOWN/MUTE` before
+/// `explorer.exe` receives them so Windows' native Volume Flyout OSD never renders a single frame
+/// while DynamicRust adjusts Core Audio and animates its own Volume HUD.
+unsafe extern "system" fn volume_key_hook_proc(
+    ncode: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if ncode == HC_ACTION as i32 && audio::is_volume_key_intercept_active() {
+        let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+        let vk = kb.vkCode;
+        let action = if vk == VK_VOLUME_UP.0 as u32 {
+            Some(VolumeKeyAction::StepUp)
+        } else if vk == VK_VOLUME_DOWN.0 as u32 {
+            Some(VolumeKeyAction::StepDown)
+        } else if vk == VK_VOLUME_MUTE.0 as u32 {
+            Some(VolumeKeyAction::ToggleMute)
+        } else {
+            None
+        };
+        if let Some(act) = action {
+            let msg = wparam.0 as u32;
+            if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+                if audio::dispatch_volume_key_action(act) {
+                    return LRESULT(1);
+                }
+            } else if msg == WM_KEYUP || msg == WM_SYSKEYUP {
+                return LRESULT(1);
+            }
+        }
+    }
+    CallNextHookEx(None, ncode, wparam, lparam)
+}
+
 fn check_fullscreen_state(ctx: &mut AppContext) {
     if !ctx.visible || ctx.ui.settings_open || ctx.drag.active {
         return;
@@ -1141,6 +1205,7 @@ fn check_fullscreen_state(ctx: &mut AppContext) {
         unsafe {
             let _ = ShowWindow(ctx.hwnd, SW_HIDE);
         }
+        sync_volume_flyout_suppression(ctx);
         sync_timers(ctx);
     } else if !should_hide && ctx.hidden_by_fullscreen {
         ctx.hidden_by_fullscreen = false;
@@ -1151,6 +1216,7 @@ fn check_fullscreen_state(ctx: &mut AppContext) {
             let _ = ShowWindow(ctx.hwnd, SW_SHOWNOACTIVATE);
         }
         ctx.ui.dirty = true;
+        sync_volume_flyout_suppression(ctx);
         sync_timers(ctx);
     }
 }
@@ -1175,14 +1241,15 @@ unsafe extern "system" fn win_event_proc(
             | EVENT_OBJECT_NAMECHANGE
             | EVENT_OBJECT_UNCLOAKED
     ) {
-        if id_object == OBJID_WINDOW.0
-            && id_child == 0
-            && !hwnd.is_invalid()
-            && notifications::should_intercept_native_toasts()
-        {
-            with_ctx(|ctx| {
-                notifications::try_intercept_native_toast_hwnd(hwnd, &ctx.notif_ctrl);
-            });
+        if id_object == OBJID_WINDOW.0 && id_child == 0 && !hwnd.is_invalid() {
+            if notifications::should_intercept_native_hardware_osd() {
+                let _ = notifications::try_intercept_native_hardware_osd_hwnd(hwnd);
+            }
+            if notifications::should_intercept_native_toasts() {
+                with_ctx(|ctx| {
+                    notifications::try_intercept_native_toast_hwnd(hwnd, &ctx.notif_ctrl);
+                });
+            }
         }
         return;
     }
@@ -1268,6 +1335,7 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                     );
                     let _ = ctx.notif_ctrl.wake_tx.send(NotifWake::ConfigChanged);
                 }
+                sync_volume_flyout_suppression(ctx);
                 ctx.media_ctrl
                     .set_web_browsing_mode(ctx.ui.config.web_browsing_mode);
                 crate::browser_bridge::set_youtube_adblock(ctx.ui.config.youtube_adblock_active());
@@ -1443,6 +1511,7 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                     ctx.ui.config.show_notifications,
                     ctx.ui.config.hide_native_notifications,
                 );
+                sync_volume_flyout_suppression(ctx);
                 let _ = ctx.notif_ctrl.wake_tx.send(NotifWake::ConfigChanged);
                 ctx.media_ctrl
                     .set_web_browsing_mode(ctx.ui.config.web_browsing_mode);
@@ -1862,6 +1931,12 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_APP_VOLUME => {
             let silent_sync = wparam.0 != 0;
+            if !silent_sync {
+                notifications::mark_recent_volume_change();
+                if notifications::should_intercept_native_hardware_osd() {
+                    notifications::hide_active_native_hardware_osd_windows();
+                }
+            }
             with_ctx(|ctx| {
                 if let Ok(v) = ctx.volume_latest.lock() {
                     let vol = *v;
@@ -1964,6 +2039,13 @@ unsafe extern "system" fn wnd_proc(
             });
             LRESULT(0)
         }
+        WM_APP_HIDE_HW_OSD => {
+            HIDE_HW_OSD_QUEUED.store(false, Ordering::Relaxed);
+            if notifications::should_intercept_native_hardware_osd() {
+                notifications::hide_active_native_hardware_osd_windows();
+            }
+            LRESULT(0)
+        }
         WM_POWERBROADCAST => {
             if wparam.0 == PBT_APMPOWERSTATUSCHANGE as usize {
                 with_ctx(|ctx| {
@@ -1980,6 +2062,37 @@ unsafe extern "system" fn wnd_proc(
                         }
                     }
                 });
+            } else if wparam.0 == PBT_POWERSETTINGCHANGE as usize && lparam.0 != 0 {
+                let setting = &*(lparam.0 as *const POWERBROADCAST_SETTING);
+                if setting.PowerSetting == GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS
+                    && setting.DataLength >= 4
+                {
+                    let raw = std::ptr::read_unaligned(setting.Data.as_ptr() as *const u32);
+                    let pct = raw.min(100) as u8;
+                    let mut should_post_hide = false;
+                    with_ctx(|ctx| {
+                        ctx.has_laptop_lcd = true;
+                        if !ctx.brightness_power_event_ok {
+                            ctx.brightness_power_event_ok = true;
+                            if ctx.brightness_timer_on {
+                                let _ = KillTimer(ctx.hwnd, TIMER_BRIGHTNESS_ID);
+                                ctx.brightness_timer_on = false;
+                            }
+                        }
+                        let had_prev = ctx.last_brightness.is_some();
+                        let changed = ctx.last_brightness != Some(pct);
+                        ctx.last_brightness = Some(pct);
+                        if had_prev && changed {
+                            notifications::mark_recent_brightness_change();
+                            ctx.ui.on_system_hud(SystemHudKind::Brightness(pct));
+                            should_post_hide = notifications::should_intercept_native_brightness_osd();
+                        }
+                    });
+                    // Never run `EnumWindows` synchronously inside `WM_POWERBROADCAST`; post one coalesced async sweep.
+                    if should_post_hide && !HIDE_HW_OSD_QUEUED.swap(true, Ordering::Relaxed) {
+                        let _ = PostMessageW(hwnd, WM_APP_HIDE_HW_OSD, WPARAM(0), LPARAM(0));
+                    }
+                }
             }
             LRESULT(1)
         }
@@ -2036,6 +2149,10 @@ unsafe extern "system" fn wnd_proc(
                             let had_prev = ctx.last_brightness.is_some();
                             ctx.last_brightness = Some(b);
                             if had_prev {
+                                notifications::mark_recent_brightness_change();
+                                if notifications::should_intercept_native_brightness_osd() {
+                                    notifications::hide_active_native_hardware_osd_windows();
+                                }
                                 ctx.ui.on_system_hud(SystemHudKind::Brightness(b));
                             }
                         }
@@ -2067,6 +2184,7 @@ unsafe extern "system" fn wnd_proc(
                     let _ = ShowWindow(ctx.hwnd, SW_SHOWNOACTIVATE);
                     ctx.visible = true;
                     ctx.hidden_by_fullscreen = false;
+                    sync_volume_flyout_suppression(ctx);
                 }
                 ensure_above_taskbar(ctx.hwnd, true);
                 arm_topmost_burst(ctx);
@@ -2127,6 +2245,7 @@ unsafe extern "system" fn wnd_proc(
                         let _ = ShowWindow(ctx.hwnd, SW_SHOWNOACTIVATE);
                         ctx.visible = true;
                         ctx.hidden_by_fullscreen = false;
+                        sync_volume_flyout_suppression(ctx);
                     }
                     ctx.ui.expanded = !ctx.ui.expanded;
                     if !ctx.ui.expanded {
@@ -2179,6 +2298,7 @@ unsafe extern "system" fn wnd_proc(
                             },
                         );
                         ctx.ui.dirty = true;
+                        sync_volume_flyout_suppression(ctx);
                         sync_timers(ctx);
                     });
                 }
@@ -2188,6 +2308,7 @@ unsafe extern "system" fn wnd_proc(
                             let _ = ShowWindow(ctx.hwnd, SW_SHOWNOACTIVATE);
                             ctx.visible = true;
                             ctx.hidden_by_fullscreen = false;
+                            sync_volume_flyout_suppression(ctx);
                         }
                         ctx.ui.expanded = true;
                         ctx.ui.settings_open = true;
@@ -2282,11 +2403,13 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_ENDSESSION => {
             if wparam.0 != 0 {
+                audio::stop_volume_key_worker();
                 notifications::shutdown_native_toast_suppression();
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_DESTROY => {
+            audio::stop_volume_key_worker();
             notifications::shutdown_native_toast_suppression();
             set_window_owner(hwnd, HWND::default());
             PostQuitMessage(0);
@@ -2489,6 +2612,24 @@ pub fn run() {
         )
     };
 
+    let vol_key_hook = unsafe {
+        SetWindowsHookExW(
+            WH_KEYBOARD_LL,
+            Some(volume_key_hook_proc),
+            hinstance,
+            0,
+        )
+        .ok()
+    };
+    let brightness_power_notify = unsafe {
+        RegisterPowerSettingNotification(
+            HANDLE(hwnd.0),
+            &GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS,
+            DEVICE_NOTIFY_WINDOW_HANDLE,
+        )
+        .ok()
+    };
+
     // Start background native services (NON-BLOCKING startup â€” zero duplicate sync Core Audio calls!)
     let hwnd_raw = hwnd.0 as isize;
     let media_ctrl =
@@ -2518,6 +2659,12 @@ pub fn run() {
         volume_latest.clone(),
         audio_devices_latest.clone(),
     );
+    audio::start_volume_key_worker(hwnd_raw, WM_APP_VOLUME, volume_latest.clone());
+    let init_hide_vol = initial_cfg.show_volume_hud && initial_cfg.hide_native_volume_flyout;
+    let init_hide_bright =
+        initial_cfg.show_system_huds && initial_cfg.hide_native_brightness_flyout;
+    audio::set_volume_key_intercept_active(init_hide_vol);
+    notifications::sync_native_hardware_osd_active(init_hide_vol, init_hide_bright);
 
     let mut ui_state = UiState::new(initial_cfg.clone(), hw_profile);
     ui_state.set_anchor(init_expand_up, init_align);
@@ -2557,6 +2704,7 @@ pub fn run() {
             num_lock_on: init_num,
             ctrl_held: false,
             has_laptop_lcd: init_brightness.is_some(),
+            brightness_power_event_ok: false,
             last_brightness: init_brightness,
             brightness_timer_on: false,
             last_device_hud_at: Instant::now() - std::time::Duration::from_secs(5),
@@ -2837,6 +2985,17 @@ pub fn run() {
         }
     }
 
+    if let Some(hpn) = brightness_power_notify {
+        unsafe {
+            let _ = UnregisterPowerSettingNotification(hpn);
+        }
+    }
+    if let Some(kh) = vol_key_hook {
+        unsafe {
+            let _ = UnhookWindowsHookEx(kh);
+        }
+    }
+    audio::stop_volume_key_worker();
     for hook in [
         fg_hook,
         menu_hook,

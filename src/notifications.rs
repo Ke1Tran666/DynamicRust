@@ -18,8 +18,9 @@ use windows::UI::Notifications::{
 use windows::Win32::Foundation::{
     CloseHandle, BOOL, HANDLE, HWND, LPARAM, RECT, WAIT_OBJECT_0, WPARAM,
 };
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK};
-use windows::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, SetWindowRgn, HRGN};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::Storage::FileSystem::{
     FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
     FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
@@ -1639,10 +1640,52 @@ pub fn activate_media_target(
 /// pay zero mutex overhead when native popup suppression is disabled.
 static INTERCEPT_NATIVE_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+/// Fast lock-free guard for Windows 10/11 native Volume Flyout (Hardware OSD) suppression.
+static INTERCEPT_VOLUME_OSD_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Fast lock-free guard for Windows 10/11 native Brightness Flyout (Hardware OSD) suppression.
+static INTERCEPT_BRIGHTNESS_OSD_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Monotonic millisecond timestamps of the most recent external Volume / Brightness events so
+/// we can selectively suppress the shared Windows Hardware OSD (`XamlExplorerHostIslandWindow` /
+/// `Xaml_WindowedPopupClass` / `NativeHWNDHost`) even when only one of Volume or Brightness
+/// suppression is enabled, and safely gate `Xaml_WindowedPopupClass` away from taskbar menus.
+static HW_OSD_EPOCH: OnceLock<Instant> = OnceLock::new();
+static LAST_VOLUME_EVENT_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_BRIGHTNESS_EVENT_MS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn hw_osd_now_ms() -> u64 {
+    let epoch = HW_OSD_EPOCH.get_or_init(Instant::now);
+    (epoch.elapsed().as_millis() as u64).saturating_add(1)
+}
+
+#[inline]
+pub fn mark_recent_volume_change() {
+    LAST_VOLUME_EVENT_MS.store(hw_osd_now_ms(), Ordering::Relaxed);
+}
+
+#[inline]
+pub fn mark_recent_brightness_change() {
+    LAST_BRIGHTNESS_EVENT_MS.store(hw_osd_now_ms(), Ordering::Relaxed);
+}
+
+#[inline]
+fn is_recent_ms(slot: &AtomicU64, window_ms: u64) -> bool {
+    let ts = slot.load(Ordering::Relaxed);
+    if ts == 0 {
+        return false;
+    }
+    hw_osd_now_ms().saturating_sub(ts) <= window_ms
+}
+
 /// Tracks native Windows toast popup HWNDs we have hidden/clipped/moved off-screen along with
 /// their original coordinates so we can cleanly restore them when the user disables suppression
 /// or exits DynamicRust.
 static SUPPRESSED_TOAST_HWNDS: OnceLock<Mutex<HashMap<isize, (i32, i32)>>> = OnceLock::new();
+
+/// Tracks suppressed native Windows 10/11 Volume OSD HWNDs and their original screen coordinates.
+static SUPPRESSED_VOLUME_OSD_HWNDS: OnceLock<Mutex<HashMap<isize, (i32, i32)>>> = OnceLock::new();
 
 /// Per-HWND throttle for dispatching UIA fallback extraction on animated toast windows
 /// (`EVENT_OBJECT_LOCATIONCHANGE` can fire at 60Hz while `ShellExperienceHost` slides a toast).
@@ -1652,6 +1695,10 @@ fn suppressed_toast_map() -> &'static Mutex<HashMap<isize, (i32, i32)>> {
     SUPPRESSED_TOAST_HWNDS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn suppressed_volume_osd_map() -> &'static Mutex<HashMap<isize, (i32, i32)>> {
+    SUPPRESSED_VOLUME_OSD_HWNDS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 fn toast_uia_dispatch_map() -> &'static Mutex<HashMap<isize, Instant>> {
     TOAST_UIA_DISPATCH_TIMES.get_or_init(|| Mutex::new(HashMap::new()))
 }
@@ -1659,6 +1706,17 @@ fn toast_uia_dispatch_map() -> &'static Mutex<HashMap<isize, Instant>> {
 #[inline]
 pub fn should_intercept_native_toasts() -> bool {
     INTERCEPT_NATIVE_ACTIVE.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn should_intercept_native_hardware_osd() -> bool {
+    INTERCEPT_VOLUME_OSD_ACTIVE.load(Ordering::Relaxed)
+        || INTERCEPT_BRIGHTNESS_OSD_ACTIVE.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn should_intercept_native_brightness_osd() -> bool {
+    INTERCEPT_BRIGHTNESS_OSD_ACTIVE.load(Ordering::Relaxed)
 }
 
 pub fn sync_native_intercept_active(enabled: bool, hide_native: bool) {
@@ -1671,30 +1729,28 @@ pub fn sync_native_intercept_active(enabled: bool, hide_native: bool) {
     }
 }
 
-/// Restores any previously clipped/off-screen native toast popup windows back to normal Windows
-/// behavior (clears empty GDI clip region and restores their original screen coordinates).
-pub fn restore_suppressed_toast_windows() {
-    let entries: Vec<(isize, (i32, i32))> = suppressed_toast_map()
+pub fn sync_native_hardware_osd_active(volume_active: bool, brightness_active: bool) {
+    let prev_any = INTERCEPT_VOLUME_OSD_ACTIVE.swap(volume_active, Ordering::Relaxed)
+        || INTERCEPT_BRIGHTNESS_OSD_ACTIVE.swap(brightness_active, Ordering::Relaxed);
+    let now_any = volume_active || brightness_active;
+    if !now_any && prev_any {
+        restore_suppressed_volume_osd_windows();
+    } else if now_any && !prev_any {
+        hide_active_native_hardware_osd_windows();
+    }
+}
+
+fn restore_tracked_windows(map: &Mutex<HashMap<isize, (i32, i32)>>) {
+    let entries: Vec<(isize, (i32, i32))> = map
         .lock()
         .map(|mut m| m.drain().collect())
         .unwrap_or_default();
-    if let Ok(mut d) = toast_uia_dispatch_map().lock() {
-        d.clear();
-    }
     for (hwnd_raw, (orig_x, orig_y)) in entries {
         unsafe {
             let hwnd = HWND(hwnd_raw as *mut _);
             if !IsWindow(hwnd).as_bool() {
                 continue;
             }
-            let _ = SetWindowRgn(hwnd, HRGN::default(), true);
-            let uncloak: u32 = 0;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_CLOAK,
-                &uncloak as *const u32 as *const c_void,
-                std::mem::size_of::<u32>() as u32,
-            );
             if orig_x > -10000 && orig_y > -10000 {
                 let _ = SetWindowPos(
                     hwnd,
@@ -1708,6 +1764,23 @@ pub fn restore_suppressed_toast_windows() {
             }
         }
     }
+}
+
+/// Restores any previously clipped/off-screen native toast popup windows back to normal Windows
+/// behavior (clears empty GDI clip region and restores their original screen coordinates).
+pub fn restore_suppressed_toast_windows() {
+    if let Ok(mut d) = toast_uia_dispatch_map().lock() {
+        d.clear();
+    }
+    restore_tracked_windows(suppressed_toast_map());
+}
+
+/// Clears any tracked Hardware OSD cooldown entries when disabling suppression.
+pub fn restore_suppressed_volume_osd_windows() {
+    if let Ok(mut m) = hw_osd_hide_map().lock() {
+        m.clear();
+    }
+    restore_tracked_windows(suppressed_volume_osd_map());
 }
 
 // =================================================================================================
@@ -2001,7 +2074,10 @@ fn sync_quiet_hours_suppression(should_suppress: bool) {
 /// `WM_ENDSESSION`, process exit).
 pub fn shutdown_native_toast_suppression() {
     INTERCEPT_NATIVE_ACTIVE.store(false, Ordering::Relaxed);
+    INTERCEPT_VOLUME_OSD_ACTIVE.store(false, Ordering::Relaxed);
+    INTERCEPT_BRIGHTNESS_OSD_ACTIVE.store(false, Ordering::Relaxed);
     restore_suppressed_toast_windows();
+    restore_suppressed_volume_osd_windows();
     unsafe {
         let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
         sync_quiet_hours_suppression(false);
@@ -2689,6 +2765,11 @@ pub fn is_native_toast_popup_window(hwnd: HWND) -> bool {
         }
         let mut rc = RECT::default();
         if GetWindowRect(hwnd, &mut rc).is_ok() {
+            // Fast short-circuit: already hidden AND already moved off-screen -> break any
+            // `EVENT_OBJECT_LOCATIONCHANGE` feedback loop before calling `OpenProcess`!
+            if !IsWindowVisible(hwnd).as_bool() && rc.left <= -10000 && rc.top <= -10000 {
+                return false;
+            }
             let w = rc.right - rc.left;
             let h = rc.bottom - rc.top;
             if w != 0 || h != 0 {
@@ -2712,33 +2793,241 @@ pub fn is_native_toast_popup_window(hwnd: HWND) -> bool {
     }
 }
 
-/// Applies an empty 0×0 clip region + off-screen coordinates + optional hide/cloak to a matched
-/// native toast popup window so Windows' slide-in animation cannot render a single pixel on screen.
+/// Moves a matched native toast popup window off-screen and optionally hides it using STRICTLY
+/// asynchronous Win32 calls (never synchronous cross-process `SetWindowRgn`/`DwmSetWindowAttribute`,
+/// which can deadlock with `explorer.exe`/`ShellExperienceHost.exe`).
+/// Short-circuits if already off-screen & hidden to prevent `EVENT_OBJECT_LOCATIONCHANGE` feedback loops.
 unsafe fn suppress_toast_hwnd_visual(hwnd: HWND, hide_now: bool) {
+    let visible = IsWindowVisible(hwnd).as_bool();
     let mut rc = RECT::default();
-    if GetWindowRect(hwnd, &mut rc).is_ok() && rc.left > -10000 && rc.top > -10000 {
+    let has_rect = GetWindowRect(hwnd, &mut rc).is_ok();
+    let on_screen = !has_rect || (rc.left > -10000 && rc.top > -10000);
+    if !on_screen && (!hide_now || !visible) {
+        return;
+    }
+    if has_rect && on_screen {
         if let Ok(mut map) = suppressed_toast_map().lock() {
             map.entry(hwnd.0 as isize).or_insert((rc.left, rc.top));
         }
     }
-    let rgn = CreateRectRgn(0, 0, 0, 0);
-    if !rgn.is_invalid() && SetWindowRgn(hwnd, rgn, true) == 0 {
-        let _ = DeleteObject(rgn);
+    if on_screen {
+        let mut flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+        if hide_now {
+            flags |= SWP_HIDEWINDOW;
+        }
+        let _ = SetWindowPos(hwnd, None, -32000, -32000, 0, 0, flags);
     }
-    let mut flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
-    if hide_now {
-        flags |= SWP_HIDEWINDOW;
-    }
-    let _ = SetWindowPos(hwnd, None, -32000, -32000, 0, 0, flags);
-    if hide_now {
+    if hide_now && visible {
         let _ = ShowWindowAsync(hwnd, SW_HIDE);
-        let cloak: u32 = 1;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAK,
-            &cloak as *const u32 as *const c_void,
-            std::mem::size_of::<u32>() as u32,
-        );
+    }
+}
+
+#[inline]
+fn is_bottom_center_hardware_osd_rect(win: RECT, mon: RECT, scale: f32) -> bool {
+    let mon_w = mon.right - mon.left;
+    let mon_h = mon.bottom - mon.top;
+    if mon_w <= 0 || mon_h <= 0 {
+        return false;
+    }
+    let win_cx = (win.left + win.right) / 2;
+    let mon_cx = (mon.left + mon.right) / 2;
+    let dx_dip = ((win_cx - mon_cx).abs() as f32 / scale).round() as i32;
+    let dist_bottom_dip = ((mon.bottom - win.bottom) as f32 / scale).round() as i32;
+    // Windows 11 hardware volume/brightness OSD sits horizontally centered ~48..140 DIPs above monitor bottom.
+    dx_dip <= 120 && (16..=220).contains(&dist_bottom_dip)
+}
+
+#[inline]
+fn is_volume_osd_dip_bounds(is_win11_xaml: bool, w_dip: i32, h_dip: i32) -> bool {
+    if is_win11_xaml {
+        // Windows 11 floating Volume/Brightness hardware OSD pill (~216x52 DIPs).
+        // Strictly excludes Alt+Tab (`Task Switching`), Task View, and Quick Settings.
+        (120..=380).contains(&w_dip) && (32..=140).contains(&h_dip)
+    } else {
+        // Windows 10 `NativeHWNDHost` + `DirectUIHWND` hardware OSD (~64x148 or media flyout).
+        (32..=480).contains(&w_dip) && (32..=280).contains(&h_dip)
+    }
+}
+
+/// Strictly identifies the floating Windows 10 (`NativeHWNDHost` + `DirectUIHWND`) or
+/// Windows 11 (`XamlExplorerHostIslandWindow` empty-title compact pill, or bottom-centered
+/// `Xaml_WindowedPopupClass` pill right after a Volume/Brightness event) native Hardware OSD
+/// flyout window. Never matches Alt+Tab (`Task Switching`), Task View, Quick Settings, Start Menu,
+/// or taskbar right-click context menus.
+pub fn is_native_hardware_osd_window(hwnd: HWND, recent_hw_event: bool) -> bool {
+    unsafe {
+        if hwnd.is_invalid() || !IsWindow(hwnd).as_bool() {
+            return false;
+        }
+        let mut cls = [0u16; 64];
+        let cn = GetClassNameW(hwnd, &mut cls);
+        if cn <= 0 {
+            return false;
+        }
+        let cls_slice = &cls[..cn as usize];
+        let is_win11_xaml = utf16_slice_eq_ascii(cls_slice, b"XamlExplorerHostIslandWindow");
+        let is_win11_popup =
+            !is_win11_xaml && utf16_slice_eq_ascii(cls_slice, b"Xaml_WindowedPopupClass");
+        let is_win10_host = !is_win11_xaml
+            && !is_win11_popup
+            && utf16_slice_eq_ascii(cls_slice, b"NativeHWNDHost");
+        if !is_win11_xaml && !is_win11_popup && !is_win10_host {
+            return false;
+        }
+        if is_win11_popup && !recent_hw_event {
+            return false;
+        }
+        // Native Volume/Brightness OSD windows have an empty title (or "PopupHost" on Xaml_WindowedPopupClass).
+        let tlen = GetWindowTextLengthW(hwnd);
+        if is_win11_popup {
+            if tlen > 0 {
+                let mut tbuf = [0u16; 32];
+                let tn = GetWindowTextW(hwnd, &mut tbuf);
+                if tn <= 0 || !utf16_slice_eq_ascii(&tbuf[..tn as usize], b"PopupHost") {
+                    return false;
+                }
+            }
+        } else if tlen != 0 {
+            return false;
+        }
+        if is_win10_host {
+            let child = FindWindowExW(hwnd, HWND::default(), w!("DirectUIHWND"), PCWSTR::null())
+                .unwrap_or_default();
+            if child.is_invalid() {
+                return false;
+            }
+        }
+        let mut rc = RECT::default();
+        if GetWindowRect(hwnd, &mut rc).is_ok() {
+            // Fast short-circuit: already hidden AND already moved off-screen -> break any
+            // `EVENT_OBJECT_LOCATIONCHANGE` feedback loop before calling `OpenProcess`!
+            if !IsWindowVisible(hwnd).as_bool() && rc.left <= -10000 && rc.top <= -10000 {
+                return false;
+            }
+            let w = rc.right - rc.left;
+            let h = rc.bottom - rc.top;
+            let dpi = GetDpiForWindow(hwnd);
+            let scale = if dpi > 0 {
+                (dpi as f32 / 96.0).max(1.0)
+            } else {
+                1.0
+            };
+            if is_win11_popup {
+                let w_dip = (w as f32 / scale).round() as i32;
+                let h_dip = (h as f32 / scale).round() as i32;
+                if !(150..=360).contains(&w_dip) || !(36..=110).contains(&h_dip) {
+                    return false;
+                }
+                let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if !GetMonitorInfoW(hmon, &mut mi).as_bool()
+                    || !is_bottom_center_hardware_osd_rect(rc, mi.rcMonitor, scale)
+                {
+                    return false;
+                }
+            } else if is_win11_xaml || w != 0 || h != 0 {
+                let w_dip = (w as f32 / scale).round() as i32;
+                let h_dip = (h as f32 / scale).round() as i32;
+                if !is_volume_osd_dip_bounds(is_win11_xaml, w_dip, h_dip) {
+                    return false;
+                }
+            }
+        } else if is_win11_xaml || is_win11_popup {
+            return false;
+        }
+        matches!(
+            window_exe_name(hwnd).as_deref(),
+            Some("explorer.exe" | "shellhost.exe" | "shellexperiencehost.exe")
+        )
+    }
+}
+
+fn should_suppress_hardware_osd_now() -> (bool, bool) {
+    let vol_on = INTERCEPT_VOLUME_OSD_ACTIVE.load(Ordering::Relaxed);
+    let bright_on = INTERCEPT_BRIGHTNESS_OSD_ACTIVE.load(Ordering::Relaxed);
+    if !vol_on && !bright_on {
+        return (false, false);
+    }
+    let recent_vol = vol_on && is_recent_ms(&LAST_VOLUME_EVENT_MS, 650);
+    let recent_bright = bright_on && is_recent_ms(&LAST_BRIGHTNESS_EVENT_MS, 650);
+    let recent_hw = recent_vol || recent_bright;
+    // When both Volume & Brightness suppression are enabled, suppress unconditionally (0ms race).
+    // When only one is enabled, suppress only within 650ms of the enabled hardware event.
+    let allow = (vol_on && bright_on) || recent_hw;
+    (allow, recent_hw)
+}
+
+/// Per-HWND cooldown timestamp so a re-showing XAML Island can never create a WinEvent ping-pong loop.
+static HW_OSD_HIDE_TIMES: OnceLock<Mutex<HashMap<isize, Instant>>> = OnceLock::new();
+
+fn hw_osd_hide_map() -> &'static Mutex<HashMap<isize, Instant>> {
+    HW_OSD_HIDE_TIMES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Hides a matched Windows 10/11 Hardware OSD window using ONLY asynchronous `ShowWindowAsync(SW_HIDE)`.
+/// Never calls synchronous cross-process `SetWindowRgn`/`DwmSetWindowAttribute` and never mutates
+/// window coordinates via `SetWindowPos` (which triggers XAML Island `WM_WINDOWPOSCHANGED` snap-back
+/// ping-pong loops on Windows 11). Rate-limited per HWND so WinEvent bursts cannot stall the UI thread.
+unsafe fn suppress_volume_osd_hwnd_visual(hwnd: HWND) -> bool {
+    if !IsWindowVisible(hwnd).as_bool() {
+        return false;
+    }
+    let key = hwnd.0 as isize;
+    let allowed = hw_osd_hide_map()
+        .try_lock()
+        .map(|mut map| {
+            let now = Instant::now();
+            if map
+                .get(&key)
+                .is_some_and(|t| now.duration_since(*t) < Duration::from_millis(40))
+            {
+                return false;
+            }
+            if map.len() > 32 {
+                map.retain(|_, t| now.duration_since(*t) < Duration::from_secs(5));
+            }
+            map.insert(key, now);
+            true
+        })
+        .unwrap_or(false);
+    if !allowed {
+        return false;
+    }
+    let _ = ShowWindowAsync(hwnd, SW_HIDE);
+    true
+}
+
+/// Immediately suppresses a matched Windows 10/11 native Volume/Brightness Hardware OSD window.
+/// Returns `true` if `hwnd` matched and was actively hidden/moved.
+pub fn try_intercept_native_hardware_osd_hwnd(hwnd: HWND) -> bool {
+    let (allow, recent_hw) = should_suppress_hardware_osd_now();
+    if !allow {
+        return false;
+    }
+    if !is_native_hardware_osd_window(hwnd, recent_hw) {
+        return false;
+    }
+    unsafe { suppress_volume_osd_hwnd_visual(hwnd) }
+}
+
+/// Hides any currently visible native Windows 10/11 Volume/Brightness Hardware OSD window.
+pub fn hide_active_native_hardware_osd_windows() {
+    let (allow, recent_hw) = should_suppress_hardware_osd_now();
+    if !allow {
+        return;
+    }
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let recent = lparam.0 != 0;
+        if IsWindowVisible(hwnd).as_bool() && is_native_hardware_osd_window(hwnd, recent) {
+            let _ = suppress_volume_osd_hwnd_visual(hwnd);
+        }
+        BOOL(1)
+    }
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(if recent_hw { 1 } else { 0 }));
     }
 }
 
@@ -4473,6 +4762,21 @@ mod tests {
         assert!(is_toast_host_window_class(&core_w));
         assert!(is_toast_host_window_class(&xaml_w));
         assert!(!is_toast_host_window_class(&chrome_w));
+
+        // Windows 11 Volume OSD compact pill vs Alt+Tab / Quick Settings
+        assert!(is_volume_osd_dip_bounds(true, 216, 52));
+        assert!(!is_volume_osd_dip_bounds(true, 1536, 816)); // Alt+Tab Task Switching
+        assert!(!is_volume_osd_dip_bounds(true, 360, 520));  // Quick Settings tall flyout
+        // Windows 10 NativeHWNDHost + DirectUIHWND OSD
+        assert!(is_volume_osd_dip_bounds(false, 64, 148));
+        assert!(!is_volume_osd_dip_bounds(false, 900, 600));
+
+        // Windows 11 bottom-center Xaml_WindowedPopupClass OSD placement check
+        let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let osd = RECT { left: 852, top: 964, right: 1068, bottom: 1016 };
+        let tray_menu = RECT { left: 1680, top: 740, right: 1900, bottom: 1020 };
+        assert!(is_bottom_center_hardware_osd_rect(osd, mon, 1.0));
+        assert!(!is_bottom_center_hardware_osd_rect(tray_menu, mon, 1.0));
     }
 
     #[test]

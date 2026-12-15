@@ -1,7 +1,7 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use windows::core::{implement, IUnknown, Interface, GUID, PCWSTR, PWSTR};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
@@ -418,6 +418,129 @@ pub fn toggle_mute() -> Result<VolumeState, String> {
             muted: !muted,
         })
     })
+}
+
+/// Hardware volume key action intercepted via `WH_KEYBOARD_LL` so Windows `explorer.exe`
+/// never spawns its native Volume Flyout OSD while DynamicRust displays its own Volume HUD.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VolumeKeyAction {
+    StepUp,
+    StepDown,
+    ToggleMute,
+}
+
+static VOLUME_KEY_INTERCEPT_ACTIVE: AtomicBool = AtomicBool::new(false);
+static VOLUME_KEY_TX: OnceLock<Mutex<Option<Sender<VolumeKeyAction>>>> = OnceLock::new();
+
+fn volume_key_tx_slot() -> &'static Mutex<Option<Sender<VolumeKeyAction>>> {
+    VOLUME_KEY_TX.get_or_init(|| Mutex::new(None))
+}
+
+#[inline]
+pub fn set_volume_key_intercept_active(active: bool) {
+    VOLUME_KEY_INTERCEPT_ACTIVE.store(active, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn is_volume_key_intercept_active() -> bool {
+    VOLUME_KEY_INTERCEPT_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Non-blocking dispatch called from `WH_KEYBOARD_LL` (<1µs, never performs COM/audio I/O on the hook thread).
+/// Returns `true` only when queued successfully so the caller can swallow the key safely.
+pub fn dispatch_volume_key_action(action: VolumeKeyAction) -> bool {
+    let Ok(guard) = volume_key_tx_slot().try_lock() else {
+        return false;
+    };
+    let Some(ref tx) = *guard else {
+        return false;
+    };
+    tx.send(action).is_ok()
+}
+
+pub fn stop_volume_key_worker() {
+    VOLUME_KEY_INTERCEPT_ACTIVE.store(false, Ordering::Relaxed);
+    if let Ok(mut guard) = volume_key_tx_slot().lock() {
+        *guard = None;
+    }
+}
+
+/// Coalesces a burst of queued `VolumeKeyAction`s into compact Core Audio operations
+/// (each `StepUp`/`StepDown` matches Windows' native ±2% step).
+fn coalesce_volume_key_actions(actions: &[VolumeKeyAction]) -> Vec<Result<i32, ()>> {
+    let mut ops: Vec<Result<i32, ()>> = Vec::new();
+    let mut pending_delta = 0i32;
+    for &act in actions {
+        match act {
+            VolumeKeyAction::StepUp => pending_delta = pending_delta.saturating_add(2),
+            VolumeKeyAction::StepDown => pending_delta = pending_delta.saturating_sub(2),
+            VolumeKeyAction::ToggleMute => {
+                if pending_delta != 0 {
+                    ops.push(Ok(pending_delta));
+                    pending_delta = 0;
+                }
+                ops.push(Err(()));
+            }
+        }
+    }
+    if pending_delta != 0 {
+        ops.push(Ok(pending_delta));
+    }
+    ops
+}
+
+/// Spawns a 0%-idle-CPU Core Audio worker that executes intercepted `VK_VOLUME_UP/DOWN/MUTE`
+/// actions and wakes DynamicRust's Volume HUD immediately without triggering Windows' native OSD.
+pub fn start_volume_key_worker(
+    hwnd_raw: isize,
+    msg_id: u32,
+    latest: Arc<Mutex<VolumeState>>,
+) {
+    let (tx, rx) = mpsc::channel::<VolumeKeyAction>();
+    if let Ok(mut guard) = volume_key_tx_slot().lock() {
+        *guard = Some(tx);
+    }
+    let _ = std::thread::Builder::new()
+        .name("vol-key-worker".to_string())
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            let _com = unsafe { ComInitGuard::new() };
+            let mut batch: Vec<VolumeKeyAction> = Vec::with_capacity(8);
+            while let Ok(first) = rx.recv() {
+                batch.clear();
+                batch.push(first);
+                while let Ok(more) = rx.try_recv() {
+                    batch.push(more);
+                    if batch.len() >= 16 {
+                        break;
+                    }
+                }
+                let mut updated: Option<VolumeState> = None;
+                for op in coalesce_volume_key_actions(&batch) {
+                    let res = match op {
+                        Ok(delta) => adjust_volume(delta),
+                        Err(()) => toggle_mute(),
+                    };
+                    if let Ok(state) = res {
+                        updated = Some(state);
+                    }
+                }
+                let final_state = updated.or_else(|| get_volume().ok());
+                if let Some(st) = final_state {
+                    if let Ok(mut g) = latest.lock() {
+                        *g = st;
+                    }
+                    unsafe {
+                        let _ = PostMessageW(
+                            HWND(hwnd_raw as *mut _),
+                            msg_id,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            }
+        });
 }
 
 /// Starts a 100% event-driven Core Audio volume & device monitor (ZERO periodic polling, 0.00% idle CPU).
@@ -962,5 +1085,18 @@ mod tests {
         assert!(looks_like_bluetooth_name("AirPods Pro (Stereo)"));
         assert!(looks_like_bluetooth_name("Sony WH-1000XM5 Bluetooth"));
         assert!(!looks_like_bluetooth_name("Speakers (Realtek(R) Audio)"));
+    }
+
+    #[test]
+    fn coalesces_volume_key_bursts_preserving_mute_order() {
+        let ops = coalesce_volume_key_actions(&[
+            VolumeKeyAction::StepUp,
+            VolumeKeyAction::StepUp,
+            VolumeKeyAction::StepDown,
+            VolumeKeyAction::ToggleMute,
+            VolumeKeyAction::StepDown,
+            VolumeKeyAction::StepDown,
+        ]);
+        assert_eq!(ops, vec![Ok(2), Err(()), Ok(-4)]);
     }
 }

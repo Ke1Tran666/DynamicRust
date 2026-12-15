@@ -15,6 +15,9 @@ const CLIENT_ALIVE_TIMEOUT: Duration = Duration::from_secs(16);
 const LONG_POLL_WAIT: Duration = Duration::from_secs(7);
 const MAX_CONCURRENT_CONNS: usize = 16;
 const MAX_BODY_BYTES: usize = 65_536;
+const MAX_CAPTIONS_BODY_BYTES: usize = 256 * 1024;
+const MAX_CACHED_CAPTIONS: usize = 24;
+const MAX_CAPTION_CUES: usize = 500;
 
 static ACTIVE_CONNS: AtomicUsize = AtomicUsize::new(0);
 
@@ -96,6 +99,25 @@ pub struct BrowserTabMedia {
     pub last_played_ms: u64,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct CaptionCue {
+    pub t: f64,
+    #[serde(default)]
+    pub d: f64,
+    pub s: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct VideoCaptions {
+    pub video_id: String,
+    #[serde(default)]
+    pub is_asr: bool,
+    #[serde(default)]
+    pub lang: String,
+    #[serde(default)]
+    pub cues: Vec<CaptionCue>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct PrimaryBrowserSnapshot {
     pub client_id: String,
@@ -136,6 +158,8 @@ struct BrowserClientEntry {
     tabs_updated_at: Option<Instant>,
 }
 
+type CaptionsListener = Arc<dyn Fn(&str) + Send + Sync>;
+
 struct BridgeState {
     seq: u64,
     yt_adblock_seq: u64,
@@ -147,6 +171,9 @@ struct BridgeState {
     yt_adblock: bool,
     clients: HashMap<String, BrowserClientEntry>,
     primary_client_id: Option<String>,
+    captions: HashMap<String, VideoCaptions>,
+    captions_order: VecDeque<String>,
+    captions_listeners: Vec<CaptionsListener>,
 }
 
 impl Default for BridgeState {
@@ -162,6 +189,9 @@ impl Default for BridgeState {
             yt_adblock: false,
             clients: HashMap::new(),
             primary_client_id: None,
+            captions: HashMap::new(),
+            captions_order: VecDeque::with_capacity(MAX_CACHED_CAPTIONS + 1),
+            captions_listeners: Vec::new(),
         }
     }
 }
@@ -301,6 +331,17 @@ pub fn primary_snapshot() -> Option<PrimaryBrowserSnapshot> {
         tabs: client.tabs.clone(),
         updated_at: client.tabs_updated_at.or(Some(client.last_seen)),
     })
+}
+
+pub fn captions_for_video(video_id: &str) -> Option<VideoCaptions> {
+    let g = hub().mu.lock().ok()?;
+    g.captions.get(video_id).cloned()
+}
+
+pub fn register_captions_listener(cb: CaptionsListener) {
+    if let Ok(mut g) = hub().mu.lock() {
+        g.captions_listeners.push(cb);
+    }
 }
 
 pub fn live_state() -> Option<BrowserMediaState> {
@@ -605,7 +646,12 @@ fn handle_client(mut stream: TcpStream, on_state_change: Arc<dyn Fn() + Send + S
             } else if k.eq_ignore_ascii_case("Host") {
                 host = Some(v.trim());
             } else if k.eq_ignore_ascii_case("Content-Length") {
-                content_len = v.trim().parse::<usize>().unwrap_or(0).min(MAX_BODY_BYTES);
+                let cap = if path.starts_with("/captions") {
+                    MAX_CAPTIONS_BODY_BYTES
+                } else {
+                    MAX_BODY_BYTES
+                };
+                content_len = v.trim().parse::<usize>().unwrap_or(0).min(cap);
             }
         }
     }
@@ -772,6 +818,49 @@ fn handle_client(mut stream: TcpStream, on_state_change: Arc<dyn Fn() + Send + S
         } else {
             write_http_response(&mut stream, "400 Bad Request", r#"{"ok":false}"#, origin);
         }
+        return;
+    }
+
+    if method.eq_ignore_ascii_case("POST") && path.starts_with("/captions") {
+        let body_bytes = read_body(&mut stream, initial_body, content_len);
+        if let Ok(mut parsed) = serde_json::from_slice::<VideoCaptions>(&body_bytes) {
+            let valid_id = parsed.video_id.len() == 11
+                && parsed
+                    .video_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+            if valid_id && !parsed.cues.is_empty() {
+                parsed.cues.retain(|c| c.t.is_finite() && c.t >= 0.0 && !c.s.trim().is_empty());
+                parsed.cues.truncate(MAX_CAPTION_CUES);
+                if parsed.cues.len() >= 3 {
+                    let vid = parsed.video_id.clone();
+                    let listeners = if let Ok(mut g) = hub().mu.lock() {
+                        let changed = g.captions.get(&vid) != Some(&parsed);
+                        g.captions_order.retain(|k| k != &vid);
+                        if g.captions_order.len() >= MAX_CACHED_CAPTIONS {
+                            if let Some(old) = g.captions_order.pop_front() {
+                                g.captions.remove(&old);
+                            }
+                        }
+                        g.captions_order.push_back(vid.clone());
+                        g.captions.insert(vid.clone(), parsed);
+                        if changed {
+                            g.captions_listeners.clone()
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    for cb in listeners {
+                        cb(&vid);
+                    }
+                    write_http_response(&mut stream, "200 OK", r#"{"ok":true}"#, origin);
+                    return;
+                }
+            }
+        }
+        write_http_response(&mut stream, "400 Bad Request", r#"{"ok":false}"#, origin);
         return;
     }
 

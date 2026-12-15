@@ -61,6 +61,234 @@
   let adTickTimer = null;
   let lastAdReportAt = 0;
 
+  // Authoritative YouTube player metadata & caption tracks pushed by yt-adblock-main.js (MAIN world)
+  const ytMetaById = new Map();
+  const fetchedCaptionVids = new Set();
+  const lastGoodYtMetricsByVid = new Map();
+  let lastPushedYtSnapshot = { video_id: null, title: '' };
+
+  function isYouTubeAdShowing() {
+    if (!isYouTubeHost) return false;
+    const player = document.querySelector('#movie_player, .html5-video-player');
+    return Boolean(
+      player &&
+        (player.classList.contains('ad-showing') ||
+          player.classList.contains('ad-interrupting') ||
+          document.querySelector('.ytp-ad-player-overlay, .ytp-ad-player-overlay-layout'))
+    );
+  }
+
+  function baseLangCode(lang) {
+    return String(lang || '')
+      .toLowerCase()
+      .split(/[-_]/)[0];
+  }
+
+  function detectTitleLangHint(title) {
+    const t = String(title || '');
+    if (/[ăâđêôơưàáảãạằắẳẵặầấẩẫậèéẻẽẹềếểễệìíỉĩịòóỏõọồốổỗộờớởỡợùúủũụừứửữựỳýỷỹỵ]/i.test(t)) {
+      return 'vi';
+    }
+    if (/[가-힣]/.test(t)) return 'ko';
+    if (/[ぁ-んァ-ン]/.test(t)) return 'ja';
+    if (/[一-龥]/.test(t)) return 'zh';
+    return null;
+  }
+
+  function pickBestCaptionTrack(tracks, title) {
+    if (!Array.isArray(tracks) || tracks.length === 0) return null;
+    const hintLang = detectTitleLangHint(title);
+    const asrTracks = tracks.filter((t) => t.kind === 'asr');
+    const manualTracks = tracks.filter((t) => t.kind !== 'asr');
+    const asrLang = asrTracks.length ? baseLangCode(asrTracks[0].languageCode) : null;
+    const targetLang = hintLang || asrLang;
+
+    if (targetLang) {
+      const manualMatch = manualTracks.find((t) => baseLangCode(t.languageCode) === targetLang);
+      if (manualMatch) return manualMatch;
+      const asrMatch = asrTracks.find((t) => baseLangCode(t.languageCode) === targetLang);
+      if (asrMatch) return asrMatch;
+    }
+    if (asrTracks.length) return asrTracks[0];
+    return manualTracks[0] || tracks[0];
+  }
+
+  function isNoiseCaptionCue(text) {
+    const trimmed = text.trim();
+    if (!trimmed) return true;
+    const noNotes = trimmed.replace(/[♪♫♬♩\s\-–—.…•*]+/g, '');
+    if (!noNotes) return true;
+    if (/^\[[^\]]{1,32}\]$/.test(trimmed) || /^\([^)]{1,32}\)$/.test(trimmed)) {
+      const inner = trimmed.slice(1, -1).trim().toLowerCase();
+      if (
+        ['music', 'âm nhạc', 'nhạc', 'applause', 'vỗ tay', 'laughter', 'cheering', 'instrumental', 'silence', 'tiếng nhạc'].includes(
+          inner
+        )
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function parseTimedtextCues(bodyText) {
+    if (!bodyText || bodyText.length < 10) return [];
+    const trimmed = bodyText.trim();
+    const cues = [];
+    if (trimmed.startsWith('{')) {
+      try {
+        const data = JSON.parse(trimmed);
+        const events = Array.isArray(data?.events) ? data.events : [];
+        for (const ev of events) {
+          if (cues.length >= 450) break;
+          const startMs = Number(ev?.tStartMs);
+          if (!Number.isFinite(startMs) || startMs < 0) continue;
+          const segs = Array.isArray(ev?.segs) ? ev.segs : null;
+          if (!segs) continue;
+          const rawText = segs
+            .map((s) => (typeof s?.utf8 === 'string' ? s.utf8 : ''))
+            .join('')
+            .replace(/\s+/g, ' ')
+            .trim();
+          if (isNoiseCaptionCue(rawText)) continue;
+          const durMs = Number(ev?.dDurationMs || 0);
+          cues.push({
+            t: Math.round(startMs) / 1000,
+            d: Number.isFinite(durMs) && durMs > 0 ? Math.round(durMs) / 1000 : 0,
+            s: rawText.slice(0, 180),
+          });
+        }
+        return cues;
+      } catch {
+        return [];
+      }
+    }
+    if (trimmed.startsWith('<')) {
+      try {
+        const doc = new DOMParser().parseFromString(trimmed, 'text/xml');
+        const nodes = doc.querySelectorAll('text, p');
+        for (const node of nodes) {
+          if (cues.length >= 450) break;
+          const startAttr = node.getAttribute('start') ?? node.getAttribute('t');
+          if (startAttr == null) continue;
+          const isMs = node.tagName.toLowerCase() === 'p' && !startAttr.includes('.');
+          const start = Number(startAttr) / (isMs ? 1000 : 1);
+          if (!Number.isFinite(start) || start < 0) continue;
+          const durAttr = node.getAttribute('dur') ?? node.getAttribute('d') ?? '0';
+          const dur = Number(durAttr) / (isMs ? 1000 : 1);
+          const rawText = (node.textContent || '').replace(/\s+/g, ' ').trim();
+          if (isNoiseCaptionCue(rawText)) continue;
+          cues.push({
+            t: Math.round(start * 1000) / 1000,
+            d: Number.isFinite(dur) && dur > 0 ? Math.round(dur * 1000) / 1000 : 0,
+            s: rawText.slice(0, 180),
+          });
+        }
+      } catch {
+        return [];
+      }
+    }
+    return cues;
+  }
+
+  async function sendCaptionsToBridge(videoId, isAsr, lang, cues) {
+    if (!videoId || cues.length < 3 || !chrome?.runtime?.id) return;
+    fetchedCaptionVids.add(videoId);
+    if (fetchedCaptionVids.size > 32) {
+      const oldest = fetchedCaptionVids.values().next().value;
+      if (oldest) fetchedCaptionVids.delete(oldest);
+    }
+    await chrome.runtime.sendMessage({
+      type: 'rustamic-yt-captions',
+      payload: {
+        video_id: videoId,
+        is_asr: Boolean(isAsr),
+        lang: baseLangCode(lang),
+        cues,
+      },
+    });
+  }
+
+  async function maybeFetchYouTubeCaptions(videoId, titleHint) {
+    if (!isYouTubeHost || !videoId || !chrome?.runtime?.id) return;
+    if (fetchedCaptionVids.has(videoId)) return;
+    const meta = ytMetaById.get(videoId);
+    if (!meta || !Array.isArray(meta.captionTracks) || meta.captionTracks.length === 0) return;
+
+    const track = pickBestCaptionTrack(meta.captionTracks, titleHint || meta.title);
+    if (!track || !track.baseUrl) return;
+    fetchedCaptionVids.add(videoId);
+
+    try {
+      const url = track.baseUrl.includes('fmt=')
+        ? track.baseUrl
+        : `${track.baseUrl}${track.baseUrl.includes('?') ? '&' : '?'}fmt=json3`;
+      let res = await fetch(url, { credentials: 'include', cache: 'force-cache' });
+      let text = res.ok ? await res.text() : '';
+      let cues = parseTimedtextCues(text);
+      if (cues.length < 3 && track.baseUrl !== url) {
+        res = await fetch(track.baseUrl, { credentials: 'include', cache: 'force-cache' });
+        text = res.ok ? await res.text() : '';
+        cues = parseTimedtextCues(text);
+      }
+      if (cues.length >= 3) {
+        await sendCaptionsToBridge(videoId, track.kind === 'asr', track.languageCode, cues);
+      } else {
+        // Allow later /api/timedtext interception from YouTube's player to populate captions
+        fetchedCaptionVids.delete(videoId);
+      }
+    } catch {
+      fetchedCaptionVids.delete(videoId);
+    }
+  }
+
+  function requestYtPlayerMeta() {
+    if (!isYouTubeHost) return;
+    try {
+      window.dispatchEvent(new CustomEvent('rustamic-request-yt-meta'));
+    } catch {
+      // Ignore
+    }
+  }
+
+  if (isYouTubeHost) {
+    const onPlayerMeta = (ev) => {
+      const d = ev?.detail;
+      if (!d || typeof d.videoId !== 'string' || d.videoId.length !== 11) return;
+      ytMetaById.set(d.videoId, d);
+      if (ytMetaById.size > 16) {
+        const oldest = ytMetaById.keys().next().value;
+        if (oldest) ytMetaById.delete(oldest);
+      }
+      void maybeFetchYouTubeCaptions(d.videoId, d.title);
+      void pushState(false);
+    };
+    const onTimedtextRaw = (ev) => {
+      const d = ev?.detail;
+      if (!d || typeof d.videoId !== 'string' || d.videoId.length !== 11 || !d.body) return;
+      if (fetchedCaptionVids.has(d.videoId)) return;
+      const cues = parseTimedtextCues(d.body);
+      if (cues.length < 3) return;
+      let isAsr = false;
+      let lang = '';
+      try {
+        const u = new URL(d.url, location.href);
+        isAsr = u.searchParams.get('kind') === 'asr';
+        lang = u.searchParams.get('lang') || '';
+      } catch {
+        // ignore
+      }
+      void sendCaptionsToBridge(d.videoId, isAsr, lang, cues);
+    };
+    window.addEventListener('rustamic-yt-timedtext-raw', onTimedtextRaw);
+    cleanupCallbacks.push(() =>
+      window.removeEventListener('rustamic-yt-timedtext-raw', onTimedtextRaw)
+    );
+    window.addEventListener('rustamic-yt-player-meta', onPlayerMeta);
+    cleanupCallbacks.push(() => window.removeEventListener('rustamic-yt-player-meta', onPlayerMeta));
+    requestYtPlayerMeta();
+  }
+
   function reportAdBlocked() {
     const now = Date.now();
     if (now - lastAdReportAt < 1800) return;
@@ -495,7 +723,30 @@
           ? `https://i.ytimg.com/vi/${video_id}/hqdefault.jpg`
           : '';
 
-    const metrics = readVideoMetrics(video);
+    const meta = video_id ? ytMetaById.get(video_id) : null;
+    if (video_id && meta) {
+      void maybeFetchYouTubeCaptions(video_id, title || meta.title);
+    }
+    const adShowing = isYouTubeAdShowing();
+    let metrics = readVideoMetrics(video);
+    if (adShowing) {
+      const saved = video_id ? lastGoodYtMetricsByVid.get(video_id) : null;
+      metrics = saved
+        ? { ...saved, is_playing: false }
+        : {
+            is_playing: false,
+            muted: metrics.muted,
+            position_secs: 0,
+            duration_secs: meta?.lengthSeconds ? Math.round(meta.lengthSeconds) : 0,
+            playback_rate: 1.0,
+          };
+    } else if (video_id && metrics.duration_secs > 0) {
+      lastGoodYtMetricsByVid.set(video_id, metrics);
+      if (lastGoodYtMetricsByVid.size > 12) {
+        const oldest = lastGoodYtMetricsByVid.keys().next().value;
+        if (oldest) lastGoodYtMetricsByVid.delete(oldest);
+      }
+    }
     const has_media = Boolean(title && (video || metrics.duration_secs > 0 || metrics.is_playing));
 
     let repeat = 0;
@@ -566,6 +817,10 @@
     const prevBtn = document.querySelector('.ytp-prev-button');
 
     const video_id = extractYtVideoId(location.href);
+    const meta = video_id ? ytMetaById.get(video_id) : null;
+    if (video_id && meta) {
+      void maybeFetchYouTubeCaptions(video_id, meta.title);
+    }
     let title = '';
     let artist = '';
     if (isShorts) {
@@ -595,6 +850,17 @@
           )
           ?.textContent?.trim() || '';
     }
+    // Prefer authoritative player metadata when SPA DOM hasn't refreshed after video_id change
+    const switchedVid =
+      Boolean(video_id) &&
+      Boolean(lastPushedYtSnapshot.video_id) &&
+      video_id !== lastPushedYtSnapshot.video_id;
+    if (meta && meta.title && (!title || (switchedVid && title === lastPushedYtSnapshot.title))) {
+      title = meta.title;
+    }
+    if (meta && meta.author && (!artist || switchedVid)) {
+      artist = meta.author;
+    }
     if (!title) {
       const docTitle = stripNotifPrefix(document.title)
         .replace(/\s*-\s*YouTube$/i, '')
@@ -604,7 +870,40 @@
       }
     }
 
-    const metrics = readVideoMetrics(video);
+    // SPA navigation guard: don't emit mismatched (new video_id + stale previous title) before metadata arrives
+    if (switchedVid && !meta && title && title === lastPushedYtSnapshot.title) {
+      requestYtPlayerMeta();
+      return null;
+    }
+
+    const adShowing = isYouTubeAdShowing();
+    let metrics = readVideoMetrics(video);
+    if (adShowing) {
+      const saved = video_id ? lastGoodYtMetricsByVid.get(video_id) : null;
+      metrics = saved
+        ? { ...saved, is_playing: false }
+        : {
+            is_playing: false,
+            muted: metrics.muted,
+            position_secs: 0,
+            duration_secs: meta?.lengthSeconds ? Math.round(meta.lengthSeconds) : 0,
+            playback_rate: 1.0,
+          };
+    } else {
+      if (metrics.duration_secs <= 0 && meta?.lengthSeconds > 0) {
+        metrics.duration_secs = Math.round(meta.lengthSeconds);
+      }
+      if (video_id && metrics.duration_secs > 0) {
+        lastGoodYtMetricsByVid.set(video_id, metrics);
+        if (lastGoodYtMetricsByVid.size > 12) {
+          const oldest = lastGoodYtMetricsByVid.keys().next().value;
+          if (oldest) lastGoodYtMetricsByVid.delete(oldest);
+        }
+      }
+    }
+    if (video_id && title) {
+      lastPushedYtSnapshot = { video_id, title };
+    }
     const artwork_url = video_id ? `https://i.ytimg.com/vi/${video_id}/hqdefault.jpg` : '';
     // Advertise as a media tab on watch/shorts/live pages with a loaded video_id or active playback
     const has_media = Boolean(
@@ -1024,8 +1323,12 @@
   // Instant SPA navigation sync (YouTube video changes update URL & artwork immediately)
   if (isYouTubeHost) {
     const onYtNav = () => {
+      requestYtPlayerMeta();
       void pushState(true);
-      setTimeout(() => void pushState(true), 350);
+      setTimeout(() => {
+        requestYtPlayerMeta();
+        void pushState(true);
+      }, 350);
     };
     window.addEventListener('yt-navigate-finish', onYtNav);
     cleanupCallbacks.push(() => window.removeEventListener('yt-navigate-finish', onYtNav));

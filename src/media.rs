@@ -43,7 +43,7 @@ pub struct MediaInfo {
     pub album: String,
     pub app_name: String,
     pub raw_app_id: String,
-    /// True for Apple Music (Windows app, iTunes, or Apple Music Web in browser) — lyrics disabled.
+    /// True for Apple Music (Windows app, iTunes, or Apple Music Web in browser).
     pub is_apple_music: bool,
     pub position_secs: f64,
     pub position_updated_at: Option<Instant>,

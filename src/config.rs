@@ -65,6 +65,8 @@ pub struct AppConfig {
     pub magnetic_snap: bool,          // magnetically snap pill to top-center/corners/edges while dragging
     pub pinned_files: Vec<String>,    // persisted File Drop Shelf references (never copied/moved)
     pub show_volume_hud: bool,
+    pub hide_native_volume_flyout: bool, // suppress default Windows volume OSD flyout when Island is active
+    pub hide_native_brightness_flyout: bool, // suppress default Windows brightness OSD flyout when Island is active
     pub ambient_glow: bool,
     pub enable_island: bool,
     pub enable_dock: bool,
@@ -151,6 +153,8 @@ impl Default for AppConfig {
             magnetic_snap: true,
             pinned_files: Vec::new(),
             show_volume_hud: true,
+            hide_native_volume_flyout: true,
+            hide_native_brightness_flyout: true,
             ambient_glow: true,
             enable_island: true,
             enable_dock: false,

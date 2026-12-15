@@ -4,6 +4,29 @@ All notable changes in this custom fork of **DynamicRust** (based on upstream **
 
 > For upstream history prior to `v1.7.2`, see [AndrewQng/DynamicRust CHANGELOG.md](https://github.com/AndrewQng/DynamicRust/blob/main/CHANGELOG.md).
 
+## [v1.7.3.1] - 2026-12-15
+
+### Added
+- **YouTube Caption Cross-Alignment & Next-Gen Lyrics Sync (`src/lyrics.rs`, `src/browser_bridge.rs`, `browser-extension/yt-adblock-main.js`, `browser-extension/content.js`, `browser-extension/service-worker.js`)**:
+  - Companion extension extracts authoritative YouTube player metadata and caption tracks from the `MAIN` world, automatically picks the best language track (with Vietnamese, Korean, Japanese, and Chinese title-language hints + noise-cue filtering), and streams cues to `POST /captions` on `127.0.0.1:27184` (up to 500 cues, 24-video cache, live listeners).
+  - Cross-aligns studio LRC timelines against manual or auto-generated (ASR) YouTube captions for the exact playing `video_id` (`align_lyrics_with_captions`) to automatically correct MV intros/cuts, mid-song skits (piecewise alignment), and subtle tempo drift — and falls back to verified manual captions (`manual_captions_to_lyrics`) when studio LRC is unavailable.
+  - Added `SyncConfidence` (`Exact`, `Aligned`, `Uncertain`) and video-ID timeline binding (`TrackLyrics.video_id`) to prevent cross-video lyric bleed on fast tab/video switches; bumped `DISK_CACHE_VERSION` to `13` and expanded YouTube/Vietnamese title & artist normalization (`clean_track_query`, `split_youtube_title_pair`).
+- **1-Click Lyric Line Sync & `~sync` Confidence Badge (`src/ui.rs`)**:
+  - Clicking any previous or upcoming lyric line on the expanded Lyrics stage (`WidgetAction::SyncToLyricLine`) solves and saves the exact per-song offset (`±60.0s`, up to 200 saved tracks) to lock lyrics immediately to the live playback clock.
+  - Displays a subtle `~sync` amber indicator when `SyncConfidence::Uncertain` is detected.
+- **Native Windows Volume & Brightness Flyout Suppression (`src/audio.rs`, `src/notifications.rs`, `src/win_app.rs`, `src/config.rs`, `src/i18n.rs`, `src/ui.rs`)**:
+  - Added **Hide Windows Volume Flyout** (`hide_native_volume_flyout`, default `true`) and **Hide Windows Brightness Flyout** (`hide_native_brightness_flyout`, default `true`) toggles in **Settings Studio → Island Behavior** (EN / VI / 中文).
+  - Intercepts hardware `VK_VOLUME_UP` / `VK_VOLUME_DOWN` / `VK_VOLUME_MUTE` keys via a non-blocking `WH_KEYBOARD_LL` hook dispatched to a `0%`-idle-CPU Core Audio worker (`start_volume_key_worker`, coalescing key bursts at Windows' native `±2%` step) so Windows `explorer.exe` never spawns duplicate Volume OSD flyouts while DynamicRust displays its Volume HUD.
+  - Added selective hardware OSD window suppression (`XamlExplorerHostIslandWindow` / `Xaml_WindowedPopupClass` / `NativeHWNDHost`) gated by monotonic Volume & Brightness event timestamps (via `RegisterPowerSettingNotification`) so taskbar menus and unrelated popups stay untouched.
+
+### Changed
+- **YouTube Ad Playback Metadata Guard (`browser-extension/content.js`, `src/media.rs`)**:
+  - Added `isYouTubeAdShowing()` player-state detection and per-`video_id` last-good metric caching so active YouTube ad overlays never overwrite track metadata or duration.
+- **Donation QR Assets (`docs/screenshots/donates/`)**:
+  - Replaced legacy `docs/donate-vietqr.jpg` with separate Bank (`donate-bank.jpg`) and MoMo (`donate-momo.jpg`) QR assets.
+
+---
+
 ## [v1.7.3] - 2026-12-14
 
 ### Added
