@@ -9,7 +9,7 @@
 #>
 param(
     [string]$Version = "1.0.0.0",
-    [string]$Publisher = "CN=00000000-0000-0000-0000-000000000000",
+    [string]$Publisher = "CN=2962EF2F-DC1C-4659-A40F-67BB8184F0A1",
     [switch]$SignTest,
     [switch]$SkipBuild
 )
@@ -59,7 +59,7 @@ New-Item -ItemType Directory -Force -Path $assets | Out-Null
 Copy-Item $exe (Join-Path $stage "OrbiBar.exe")
 (Get-Content (Join-Path $PSScriptRoot "msix\AppxManifest.xml") -Raw).
     Replace("__VERSION__", $Version).
-    Replace('Publisher="CN=00000000-0000-0000-0000-000000000000"', "Publisher=`"$Publisher`"") |
+    Replace('Publisher="CN=2962EF2F-DC1C-4659-A40F-67BB8184F0A1"', "Publisher=`"$Publisher`"") |
     Set-Content -Path (Join-Path $stage "AppxManifest.xml") -Encoding UTF8
 
 # ---------- 3. Generate Store visual assets from icon.png ----------

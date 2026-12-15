@@ -7,16 +7,16 @@
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
   IgnorableNamespaces="uap uap3 desktop rescap">
 
-  <!-- Replace Name & Publisher with your reserved values from Partner Center > OrbiBar > Product identity -->
+  <!-- Values reserved in Partner Center > OrbiBar > Product identity -->
   <Identity
-    Name="OrbiBar.App"
-    Publisher="CN=00000000-0000-0000-0000-000000000000"
+    Name="Ke1Tran666.OrbiBar"
+    Publisher="CN=2962EF2F-DC1C-4659-A40F-67BB8184F0A1"
     Version="__VERSION__"
     ProcessorArchitecture="x64" />
 
   <Properties>
     <DisplayName>OrbiBar</DisplayName>
-    <PublisherDisplayName>OrbiBar</PublisherDisplayName>
+    <PublisherDisplayName>Ke1Tran666</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
     <Description>Liquid-glass floating HUD bar for Windows, written in pure native Rust (Direct2D + DirectComposition).</Description>
   </Properties>
