@@ -80,6 +80,7 @@ pub enum MediaCommand {
     Previous,
     Seek(f64),
     SwitchSession(i32),
+    #[allow(dead_code)]
     SwitchBrowserTab(i32),
     ToggleLike,
     ToggleShuffle,
