@@ -1,6 +1,6 @@
 [package]
 name = "dynamic-rust"
-version = "2.0.0"
+version = "2.0.1"
 description = "OrbiBar — Native Pure-Rust Liquid Glass Floating Bar for Windows 10/11, macOS & Linux (GPL-3.0 fork of DynamicRust)"
 authors = ["AndrewNg (AndrewQng) <https://github.com/AndrewQng>"]
 license = "GPL-3.0-only"

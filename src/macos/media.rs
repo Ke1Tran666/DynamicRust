@@ -33,6 +33,8 @@ pub struct MediaInfo {
     pub can_like: bool,
     pub session_index: usize,
     pub session_count: usize,
+    pub playing_tab_index: usize,
+    pub playing_tab_count: usize,
 }
 
 impl PartialEq for MediaInfo {
@@ -56,6 +58,8 @@ impl PartialEq for MediaInfo {
             && self.can_like == other.can_like
             && self.session_index == other.session_index
             && self.session_count == other.session_count
+            && self.playing_tab_index == other.playing_tab_index
+            && self.playing_tab_count == other.playing_tab_count
     }
 }
 
@@ -76,6 +80,7 @@ pub enum MediaCommand {
     Previous,
     Seek(f64),
     SwitchSession(i32),
+    SwitchBrowserTab(i32),
     ToggleLike,
     ToggleShuffle,
     CycleRepeat,
@@ -570,6 +575,7 @@ fn send_session_command(active: &SessionSnapshot, cmd: &MediaCommand, mc_bin: Op
                 MediaCommand::Previous => vec!["previous-track".to_string()],
                 MediaCommand::Seek(pos) => vec!["seek".to_string(), format!("{:.2}", pos.max(0.0))],
                 MediaCommand::SwitchSession(_)
+                | MediaCommand::SwitchBrowserTab(_)
                 | MediaCommand::ToggleLike
                 | MediaCommand::ToggleShuffle
                 | MediaCommand::CycleRepeat => return,
@@ -595,6 +601,7 @@ fn send_session_command(active: &SessionSnapshot, cmd: &MediaCommand, mc_bin: Op
             format!(r#"tell application "{app}" to set player position to {:.2}"#, pos.max(0.0))
         }
         MediaCommand::SwitchSession(_)
+        | MediaCommand::SwitchBrowserTab(_)
         | MediaCommand::ToggleLike
         | MediaCommand::ToggleShuffle
         | MediaCommand::CycleRepeat => return,
@@ -707,6 +714,8 @@ fn run_media_loop(
                 can_like: false,
                 session_index: last_idx,
                 session_count: last_sessions.len(),
+                playing_tab_index: 0,
+                playing_tab_count: 0,
             }
         } else {
             MediaInfo::default()

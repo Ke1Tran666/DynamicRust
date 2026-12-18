@@ -145,6 +145,7 @@ pub enum WidgetAction {
     MediaRepeat,
     MediaLike,
     MediaSwitch,
+    MediaTabSwitch,
     ActivateMediaSource,
     CloseMediaTab,
     ToggleMute,
@@ -171,7 +172,6 @@ pub enum WidgetAction {
     ToggleLyrics,
     ToggleLyricsIcon,
     ToggleWebBrowsingMode,
-    ToggleBlockYoutubeAds,
     SetLyricsIdleLines(u8),
     ToggleLyricsDynamicWidth,
     SetLyricsAlign(&'static str),
@@ -2140,6 +2140,9 @@ impl UiState {
                 WidgetAction::MediaSwitch => {
                     effects.push(UiEffect::MediaCmd(MediaCommand::SwitchSession(1)))
                 }
+                WidgetAction::MediaTabSwitch => {
+                    effects.push(UiEffect::MediaCmd(MediaCommand::SwitchBrowserTab(1)))
+                }
                 WidgetAction::ActivateMediaSource => {
                     effects.push(UiEffect::ActivateMediaSource);
                 }
@@ -2252,15 +2255,6 @@ impl UiState {
                 }
                 WidgetAction::ToggleWebBrowsingMode => {
                     self.config.web_browsing_mode = !self.config.web_browsing_mode;
-                    effects.push(UiEffect::SaveConfig);
-                }
-                WidgetAction::ToggleBlockYoutubeAds => {
-                    if !self.config.web_browsing_mode {
-                        self.config.web_browsing_mode = true;
-                        self.config.block_youtube_ads = true;
-                    } else {
-                        self.config.block_youtube_ads = !self.config.block_youtube_ads;
-                    }
                     effects.push(UiEffect::SaveConfig);
                 }
                 WidgetAction::SetLyricsIdleLines(n) => {
@@ -2687,6 +2681,12 @@ impl UiState {
                     matches!(w.action, WidgetAction::MediaSwitch)
                         && w.rect.contains(self.mouse_x, self.mouse_y)
                 });
+            let over_media_tab_switch = self.expanded_panel == ExpandedPanel::Media
+                && self.media.playing_tab_count > 1
+                && self.widgets.iter().any(|w| {
+                    matches!(w.action, WidgetAction::MediaTabSwitch)
+                        && w.rect.contains(self.mouse_x, self.mouse_y)
+                });
             let over_focus_time = self.expanded_panel == ExpandedPanel::Focus
                 && self.widgets.iter().any(|w| {
                     matches!(
@@ -2712,6 +2712,9 @@ impl UiState {
             } else if over_media_switch && delta != 0 {
                 let step = if delta < 0 { 1 } else { -1 };
                 effects.push(UiEffect::MediaCmd(MediaCommand::SwitchSession(step)));
+            } else if over_media_tab_switch && delta != 0 {
+                let step = if delta < 0 { 1 } else { -1 };
+                effects.push(UiEffect::MediaCmd(MediaCommand::SwitchBrowserTab(step)));
             } else if over_focus_time && delta != 0 {
                 let step = if delta > 0 { 60 } else { -60 };
                 self.step_focus_duration(step, &mut effects);
@@ -7420,8 +7423,19 @@ impl UiState {
             self.np_artist_w = w;
             w
         };
-        let artist_overflow = (artist_w - meta_w + 8.0).max(0.0);
-        r.push_rect_clip(meta_x, art_y + 42.0, meta_w, 19.0);
+        let has_tab_switcher = self.media.has_session && self.media.playing_tab_count > 1;
+        let tab_sw_w = if self.media.playing_tab_count >= 10 {
+            56.0
+        } else {
+            50.0
+        };
+        let artist_avail_w = if has_tab_switcher {
+            (meta_w - tab_sw_w - 10.0).max(60.0)
+        } else {
+            meta_w
+        };
+        let artist_overflow = (artist_w - artist_avail_w + 8.0).max(0.0);
+        r.push_rect_clip(meta_x, art_y + 42.0, artist_avail_w, 19.0);
         if artist_overflow > 0.5 {
             let off = ping_pong_offset(self.title_marquee_secs, artist_overflow, 24.0 * s);
             r.draw_text(
@@ -7442,7 +7456,7 @@ impl UiState {
                 artist,
                 meta_x,
                 art_y + 43.0,
-                meta_w.max(artist_w + 20.0),
+                artist_avail_w.max(artist_w + 20.0),
                 17.0,
                 family,
                 artist_sz,
@@ -7454,6 +7468,64 @@ impl UiState {
         }
         r.pop_rect_clip();
         self.title_has_overflow = title_overflow > 0.5 || artist_overflow > 0.5;
+
+        // Browser media tab switcher pill placed cleanly on the right beside title/artist
+        if has_tab_switcher {
+            let tab_sw_h = 22.0;
+            let tab_rect = RectF {
+                x: cx + cw - pad_r - tab_sw_w,
+                y: art_y + 39.0,
+                w: tab_sw_w,
+                h: tab_sw_h,
+            };
+            let tab_hov = tab_rect.contains(self.mouse_x, self.mouse_y);
+            r.draw_glass_pill_btn(
+                tab_rect.x,
+                tab_rect.y,
+                tab_rect.w,
+                tab_rect.h,
+                tab_sw_h * 0.5,
+                tab_hov,
+                false,
+                accent,
+            );
+            let tab_cy = tab_rect.y + tab_sw_h * 0.5;
+            let ic_x = tab_rect.x + 8.0;
+            let ic_y = tab_cy - 3.6;
+            let ic_col = Rgba::new(accent.r, accent.g, accent.b, 0.95);
+            r.draw_rounded_rect(
+                ic_x + 2.2,
+                ic_y - 1.8,
+                7.2,
+                6.2,
+                1.6,
+                1.1,
+                Rgba::new(1.0, 1.0, 1.0, 0.45),
+            );
+            r.draw_rounded_rect(ic_x, ic_y, 7.6, 6.6, 1.6, 1.25, ic_col);
+            let tab_txt = format!(
+                "{}/{}",
+                self.media.playing_tab_index + 1,
+                self.media.playing_tab_count
+            );
+            r.draw_text(
+                &tab_txt,
+                tab_rect.x + 16.0,
+                tab_rect.y,
+                tab_rect.w - 18.0,
+                tab_rect.h,
+                family,
+                10.5 * fscale,
+                600,
+                Rgba::new(1.0, 1.0, 1.0, 0.96),
+                TextAlign::Center,
+                crisp,
+            );
+            self.widgets.push(HitItem {
+                rect: tab_rect,
+                action: WidgetAction::MediaTabSwitch,
+            });
+        }
 
         // Tight, balanced vertical rhythm + optional centered 3-line Liquid Glass Live Lyrics stage!
         let show_lyr = self.has_expanded_lyrics();
@@ -9602,9 +9674,8 @@ impl UiState {
                     crisp,
                 );
 
-                // Web Browsing Mode: auto-ignore short social/feed videos + block YouTube ads via Bridge extension
+                // Web Browsing Mode: auto-ignore short social/feed videos
                 let web_browse = self.config.web_browsing_mode;
-                let yt_ads_active = self.config.youtube_adblock_active();
                 y = self.draw_pills_row(
                     r,
                     inner_x,
@@ -9614,22 +9685,15 @@ impl UiState {
                     view_h,
                     tr.web_browse_title,
                     tr.web_browse_sub,
-                    &[
-                        (
-                            tr.web_browse_yt_ads,
-                            yt_ads_active,
-                            WidgetAction::ToggleBlockYoutubeAds,
-                        ),
-                        (
-                            if web_browse {
-                                tr.web_browse_on
-                            } else {
-                                tr.web_browse_off
-                            },
-                            web_browse,
-                            WidgetAction::ToggleWebBrowsingMode,
-                        ),
-                    ],
+                    &[(
+                        if web_browse {
+                            tr.web_browse_on
+                        } else {
+                            tr.web_browse_off
+                        },
+                        web_browse,
+                        WidgetAction::ToggleWebBrowsingMode,
+                    )],
                     accent,
                     family,
                     fscale,

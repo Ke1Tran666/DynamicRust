@@ -204,7 +204,6 @@ impl CoreRuntime {
             make_wake(ev_tx.clone(), || AppEvent::MediaUpdated),
             cfg.web_browsing_mode,
         );
-        crate::browser_bridge::set_youtube_adblock(cfg.youtube_adblock_active());
         let lyrics_ctrl = lyrics::start_lyrics_service(make_wake(ev_tx.clone(), || {
             AppEvent::LyricsUpdated
         }));
@@ -430,9 +429,6 @@ impl CoreRuntime {
                     self.ui.hardware = self.perf.profile(&self.ui.config);
                     self.media_ctrl
                         .set_web_browsing_mode(self.ui.config.web_browsing_mode);
-                    crate::browser_bridge::set_youtube_adblock(
-                        self.ui.config.youtube_adblock_active(),
-                    );
                     self.sys_ctrl
                         .active_flag
                         .store(self.ui.wants_live_sys_stats(), Ordering::Relaxed);
@@ -539,9 +535,6 @@ impl CoreRuntime {
                     self.ui.hardware = self.perf.profile(&self.ui.config);
                     self.media_ctrl
                         .set_web_browsing_mode(self.ui.config.web_browsing_mode);
-                    crate::browser_bridge::set_youtube_adblock(
-                        self.ui.config.youtube_adblock_active(),
-                    );
                     self.sys_ctrl
                         .active_flag
                         .store(self.ui.wants_live_sys_stats(), Ordering::Relaxed);

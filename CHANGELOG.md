@@ -4,6 +4,23 @@ All notable changes in this custom fork of **DynamicRust** (based on upstream **
 
 > For upstream history prior to `v1.7.2`, see [AndrewQng/DynamicRust CHANGELOG.md](https://github.com/AndrewQng/DynamicRust/blob/main/CHANGELOG.md).
 
+## [v2.0.1] - 2026-12-18
+
+### Added
+- **Native Multi-Tab Browser Media Switcher (`src/notifications.rs`, `src/media.rs`, `src/ui.rs`, `src/linux/media.rs`, `src/macos/media.rs`)**:
+  - Scans all open windows of the active Windows browser via UI Automation (`scan_playing_browser_tabs`, `is_uia_tab_playing_audio`, `is_known_media_tab_title`) to detect active media tabs — both audio-playing tabs (including Chrome/Edge speaker `"Mute tab"` / `"Tắt tiếng thẻ"` button detection across EN/VI/ZH) and paused tabs on **YouTube, YouTube Music, Spotify Web, SoundCloud, and Apple Music** — with zero browser extension required.
+  - Added a dedicated **Browser Media Tab Switcher pill (`1/N` with stacked-tab icon)** beside the track artist in the expanded Media view (`WidgetAction::MediaTabSwitch`, `MediaCommand::SwitchBrowserTab`, `playing_tab_index` / `playing_tab_count`), supporting both **click** and **mouse-wheel scrolling** to cycle tabs directly.
+  - Added in-memory SMTC track metadata & album-art caching per browser tab (`browser_track_cache` + `pending_tab_override`) so switching to a paused tab previews its real track info and artwork immediately; pressing **Play** focuses that tab and triggers playback (`K` on YouTube / YouTube Music, `Space` elsewhere via `play_browser_tab_hint`) to sync Windows SMTC seamlessly.
+
+### Changed
+- **Streamlined Native SMTC Media Engine (`src/media.rs`)**:
+  - Simplified browser media session tracking back to the native Windows SMTC pipeline paired with UIA browser tab scanning (removing redundant extension multi-tab isolation & WinHTTP artwork polling from `media.rs` while retaining `browser_bridge` for live Shuffle/Repeat/Like commands and YouTube captions alignment).
+- **Web Browsing Mode Simplified & YouTube AdBlock Temporarily Disabled (`src/config.rs`, `src/i18n.rs`, `src/ui.rs`, `src/win_app.rs`, `src/linux/app.rs`, `src/macos/app.rs`)**:
+  - Temporarily disabled the in-app **YouTube AdBlock** toggle (`block_youtube_ads` defaults to `false`, `youtube_adblock_active()` returns `false`, removed the Studio `YT AdBlock` pill and strings across EN / VI / 中文).
+  - Focused **Web Browsing Mode** strictly on auto-ignoring short social feed clips (TikTok, Reels, Shorts).
+
+---
+
 ## [v2.0.0.0] - 2026-12-15
 
 ### Added

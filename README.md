@@ -40,15 +40,16 @@
 
 Most desktop widgets and floating media bars bundle Chromium or WebView2, spawning half a dozen background processes, stuttering on high-refresh monitors, and polling the OS nonstop even when nothing is playing.
 
-**OrbiBar** is written in **100% pure native Rust** with frame-rate-independent Liquid Glass spring physics (`60Hz–360Hz+`), event-driven kernel sleep (`0.00%` idle CPU), and deep OS integration across **Windows, macOS, and Linux** — unifying media controls, YouTube-caption-aligned live lyrics, a multi-tab browser bridge with YouTube AdBlock, native Windows Volume & Brightness OSD replacement, a custom focus timer, file drop shelf, multi-GPU monitor, notifications center, and standalone Windows VPN in a single ~1.6 MB native binary.
+**OrbiBar** is written in **100% pure native Rust** with frame-rate-independent Liquid Glass spring physics (`60Hz–360Hz+`), event-driven kernel sleep (`0.00%` idle CPU), and deep OS integration across **Windows, macOS, and Linux** — unifying media controls, native multi-tab browser media switching, YouTube-caption-aligned live lyrics, native Windows Volume & Brightness OSD replacement, a custom focus timer, file drop shelf, multi-GPU monitor, notifications center, and standalone Windows VPN in a single ~1.6 MB native binary.
 
 ---
 
 ## Key Features
 
-### 1. Media Controls, Next-Gen Synced Lyrics & Multi-Tab Browser Bridge
+### 1. Media Controls, Native Multi-Tab Browser Switcher & Next-Gen Synced Lyrics
 - **Universal Media Controls:** Syncs with **Spotify** (including OAuth 2.0 PKCE Like), **YouTube / YouTube Music**, **Apple Music** (Windows UIA Shuffle/Repeat), **SoundCloud**, and **VLC** — with album-art adaptive Liquid Glass tinting, interactive wavy seekbar, real-time WASAPI loopback spectrum visualizer, 1-click audio output switcher, and mouse-wheel multi-source switching (`1/N`).
-- **OrbiBar Media Bridge & YouTube AdBlock ([`browser-extension/`](browser-extension/) v1.2.0):** Pure Vanilla JS Manifest V3 extension over localhost (`127.0.0.1:27184`) providing multi-tab media isolation (**YouTube, YouTube Music, Facebook, Spotify Web, SoundCloud**), primary/standby browser profile coordination, Shuffle/Repeat/Like sync, focus/close active tab actions, ad-metadata protection, and 3-layer **YouTube AdBlock** synced with **Web Browsing Mode**.
+- **Native Multi-Tab Browser Switcher (Zero Extension Required):** Scans open Windows browser windows via UI Automation to detect both audio-playing and paused media tabs (**YouTube, YouTube Music, Spotify Web, SoundCloud, Apple Music**). Click or scroll the stacked-tab **`1/N`** pill beside the artist line to switch tabs, preview cached track metadata & artwork for paused tabs, and press **Play** to jump to and resume playback (`K` on YouTube, `Space` elsewhere).
+- **Optional OrbiBar Media Bridge ([`browser-extension/`](browser-extension/)):** Pure Vanilla JS Manifest V3 extension over localhost (`127.0.0.1:27184`) for real-time **Shuffle, Repeat, and Like** sync on web players (including Spotify Web Free) and streaming YouTube caption tracks for lyric cross-alignment. *(In-app YouTube AdBlock toggle is temporarily disabled; **Web Browsing Mode** focuses on auto-ignoring short social feed clips like TikTok, Reels, and Shorts.)*
 - **YouTube Caption Cross-Aligned Lyrics & 1-Click Line Sync:** Queries **Unison**, **LRCLIB**, and **NetEase Cloud Music**, cross-aligns LRC timelines against YouTube manual/ASR captions for the exact playing `video_id` (plus **SponsorBlock** MV intro alignment & speed-edit retiming for *Slowed / Sped Up / Nightcore*), offers **1-click lyric line sync** with per-song offsets and a `~sync` confidence badge, keeps a 24-track RAM LRU + atomic disk cache, and automatically filters non-music social clips.
 
 ### 2. Native OS HUD Replacement, Productivity, Telemetry & Built-In VPN
@@ -72,7 +73,7 @@ Use the mouse wheel or the vertical dot rail inside the expanded bar to cycle ac
 
 | Section | View | Purpose |
 | :--- | :--- | :--- |
-| **Expanded Bar** | **Media & Lyrics** | Playback controls, wavy seekbar, 3-line synced lyrics stage with 1-click sync, audio output & `1/N` source switcher |
+| **Expanded Bar** | **Media & Lyrics** | Playback controls, wavy seekbar, 3-line synced lyrics stage with 1-click sync, audio output, app (`1/N`) & native browser tab (`1/N`) switchers |
 | | **Focus Timer** | Custom `1s–24h` Pomodoro/countdown timer with direct typing, steppers, and scroll tuning |
 | | **File Shelf** | Drag-in temporary file pinning and drag-out sharing to Explorer, browsers, or chat apps |
 | | **System Monitor** | Real-time CPU, RAM, and all physical GPUs (iGPU + dGPU utilization & VRAM) |
@@ -80,7 +81,7 @@ Use the mouse wheel or the vertical dot rail inside the expanded bar to cycle ac
 | | **Built-In VPN** | Standalone Windows SSTP/L2TP VPN with `AUTO` Steam/Workshop check, country picker & live IP |
 | **OrbiBar Studio** | **Engine & Font** | Refresh rate (`Auto` / `30–500Hz`), RAM mode, VSync, DirectWrite rendering, custom fonts & weight |
 | | **Liquid Glass** | 4 GPU presets (`Liquid`, `Crystal`, `Frosted`, `Smoked`), opacity, rim glow, album tint & 8 accents |
-| | **Island Behavior** | Language (`EN` / `VI` / `中文`), docking, auto-hide, scale (`85%–125%`), Lyrics, Web Browsing + YT AdBlock, Volume/Brightness OSD suppression & Notifications |
+| | **Island Behavior** | Language (`EN` / `VI` / `中文`), docking, auto-hide, scale (`85%–125%`), Lyrics, Web Browsing Mode (short clips), Volume/Brightness OSD suppression & Notifications |
 
 ---
 
@@ -119,7 +120,7 @@ Compiled with Rust release `LTO + opt-level="s" + strip` and zero browser runtim
 *(For step-by-step controls, shortcuts, and troubleshooting, see the [Usage Guide](docs/USAGE.md).)*
 - **Windows:**
   - Run `OrbiBar-*-windows-x64.exe` directly (portable) or install the `OrbiBar-*-x64.msix` package. If SmartScreen prompts on unsigned community builds, click **More info → Run anyway** (or inspect and build from source).
-  - **Optional Browser Extension (YouTube AdBlock & Multi-Tab Bridge):** Open `chrome://extensions` (or `edge://extensions`), enable **Developer mode**, click **Load unpacked**, and select the [`browser-extension/`](browser-extension/) folder (or extract `OrbiBar-Browser-Extension-*.zip`). Enable **YT AdBlock (`Chặn QC YT`)** in **OrbiBar Studio → Island Behavior → Web Browsing Mode**.
+  - **Optional Browser Extension (Web Shuffle/Repeat/Like & YouTube Captions):** Open `chrome://extensions` (or `edge://extensions`), enable **Developer mode**, click **Load unpacked**, and select the [`browser-extension/`](browser-extension/) folder (or extract `OrbiBar-Browser-Extension-*.zip`).
 - **macOS:**
   - Open the `.dmg` and drag `OrbiBar.app` to **Applications**. On unsigned builds blocked by Gatekeeper, run `xattr -dr com.apple.quarantine /Applications/OrbiBar.app`.
 - **Linux:**
@@ -161,8 +162,8 @@ cargo build --release
 ```
 
 ```text
-Windows: target/release/dynamic-rust.exe  (or ./packaging/build-msix.ps1 -Version 2.0.0.0)
-macOS:   ./packaging/build-macos-dmg.sh v2.0.0.0
+Windows: target/release/dynamic-rust.exe  (or ./packaging/build-msix.ps1 -Version 2.0.1.0)
+macOS:   ./packaging/build-macos-dmg.sh v2.0.1
 Linux:   target/release/dynamic-rust
 ```
 

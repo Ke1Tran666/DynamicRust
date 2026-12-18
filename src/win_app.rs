@@ -1338,7 +1338,6 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 sync_volume_flyout_suppression(ctx);
                 ctx.media_ctrl
                     .set_web_browsing_mode(ctx.ui.config.web_browsing_mode);
-                crate::browser_bridge::set_youtube_adblock(ctx.ui.config.youtube_adblock_active());
                 ctx.media_ctrl
                     .set_spotify_client_id(&ctx.ui.config.spotify_client_id);
                 if (ctx.ui.config.show_sys_stats && !prev_sys)
@@ -1515,7 +1514,6 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 let _ = ctx.notif_ctrl.wake_tx.send(NotifWake::ConfigChanged);
                 ctx.media_ctrl
                     .set_web_browsing_mode(ctx.ui.config.web_browsing_mode);
-                crate::browser_bridge::set_youtube_adblock(ctx.ui.config.youtube_adblock_active());
                 ctx.sys_ctrl.trigger_refresh();
                 ctx.perf.update_from_config(&ctx.ui.config);
                 ctx.ui.hardware = ctx.perf.profile(&ctx.ui.config);
@@ -2634,7 +2632,6 @@ pub fn run() {
     let hwnd_raw = hwnd.0 as isize;
     let media_ctrl =
         media::start_media_service(hwnd_raw, WM_APP_MEDIA, initial_cfg.web_browsing_mode);
-    crate::browser_bridge::set_youtube_adblock(initial_cfg.youtube_adblock_active());
     let lyrics_ctrl = lyrics::start_lyrics_service(hwnd_raw, WM_APP_LYRICS);
     let notif_ctrl = notifications::start_notification_service(
         hwnd_raw,

@@ -40,15 +40,16 @@
 
 Phần lớn widget desktop hiện nay đều đóng gói kèm Chromium hoặc WebView2, mở hàng loạt tiến trình nền, khựng khung hình trên màn hình tần số quét cao và liên tục dò hệ thống ngay cả khi không có nhạc đang phát.
 
-**OrbiBar** được viết **100% bằng Rust thuần gốc** với vật lý lò xo Liquid Glass mượt độc lập tần số quét (`60Hz–360Hz+`), cơ chế ngủ nhân hệ điều hành theo sự kiện (`0.00%` CPU khi nghỉ) và tích hợp sâu trên cả **Windows, macOS và Linux** — gom trọn điều khiển nhạc, lời bài hát căn khớp phụ đề YouTube, cầu nối trình duyệt đa tab kèm chặn quảng cáo YouTube, ẩn popup âm lượng/độ sáng Windows gốc, hẹn giờ tập trung tùy biến, kệ thả tệp, giám sát đa GPU, trung tâm thông báo và VPN tích hợp chỉ trong một file thực thi ~1.6 MB.
+**OrbiBar** được viết **100% bằng Rust thuần gốc** với vật lý lò xo Liquid Glass mượt độc lập tần số quét (`60Hz–360Hz+`), cơ chế ngủ nhân hệ điều hành theo sự kiện (`0.00%` CPU khi nghỉ) và tích hợp sâu trên cả **Windows, macOS và Linux** — gom trọn điều khiển nhạc, chuyển tab media trình duyệt thuần gốc không cần extension, lời bài hát căn khớp phụ đề YouTube, ẩn popup âm lượng/độ sáng Windows gốc, hẹn giờ tập trung tùy biến, kệ thả tệp, giám sát đa GPU, trung tâm thông báo và VPN tích hợp chỉ trong một file thực thi ~1.6 MB.
 
 ---
 
 ## OrbiBar làm được gì?
 
-### 1. Điều khiển Media, Lời bài hát thế hệ mới & Cầu nối trình duyệt đa tab
+### 1. Điều khiển Media, Chuyển tab trình duyệt thuần gốc & Lời bài hát thế hệ mới
 - **Điều khiển nhạc đa nguồn:** Hỗ trợ **Spotify** (có nút Yêu thích OAuth 2.0 PKCE), **YouTube / YouTube Music**, **Apple Music** (hỗ trợ Shuffle/Repeat qua Windows UIA), **SoundCloud** và **VLC** — tự nhuộm màu Liquid Glass theo ảnh bìa, thanh tua dạng sóng tương tác, hiệu ứng sóng nhạc WASAPI loopback theo thời gian thực, đổi loa/tai nghe trong 1 click và lăn chuột đổi nguồn phát (`1/N`).
-- **OrbiBar Media Bridge & Chặn quảng cáo YouTube ([`browser-extension/`](browser-extension/) v1.2.0):** Tiện ích Manifest V3 viết thuần Vanilla JS kết nối qua localhost (`127.0.0.1:27184`) giúp tách biệt media từng tab (**YouTube, YouTube Music, Facebook, Spotify Web, SoundCloud**), đồng bộ nhiều profile trình duyệt (Primary/Standby), điều khiển Shuffle/Repeat/Like, nhảy thẳng hoặc đóng tab đang phát, chống ghi đè metadata khi hiện quảng cáo, kèm **chặn quảng cáo YouTube 3 lớp** đồng bộ với **Chế độ lướt web**.
+- **Chuyển tab Media trình duyệt thuần gốc (Không cần cài Extension):** Tự quét các cửa sổ trình duyệt Windows qua UI Automation để nhận diện cả tab đang phát tiếng lẫn tab media đang tạm dừng (**YouTube, YouTube Music, Spotify Web, SoundCloud, Apple Music**). Bấm hoặc lăn chuột trên nút **`1/N`** (biểu tượng tab xếp chồng) ngay cạnh tên ca sĩ để đổi tab tức thì, xem trước tên bài & ảnh bìa đã cache của tab đang dừng, và bấm **Phát** để nhảy sang tab đó và phát ngay (`K` trên YouTube, `Space` trên trang khác).
+- **Extension tùy chọn OrbiBar Media Bridge ([`browser-extension/`](browser-extension/)):** Tiện ích Manifest V3 viết thuần Vanilla JS qua localhost (`127.0.0.1:27184`) giúp đồng bộ **Shuffle, Repeat, Like** theo thời gian thực trên trình phát web (kể cả Spotify Web miễn phí) và đẩy phụ đề YouTube để căn khớp lời bài hát. *(Công tắc Chặn QC YouTube trong app đang tạm tắt; **Chế độ lướt web** tập trung tự bỏ qua clip ngắn TikTok, Reels, Shorts.)*
 - **Lời bài hát căn khớp phụ đề YouTube & Đồng bộ 1-Click:** Truy vấn **Unison**, **LRCLIB** và **NetEase Cloud Music**, tự đối chiếu mốc thời gian LRC với phụ đề YouTube (thủ công/ASR) theo đúng `video_id` kết hợp **SponsorBlock** và tự khớp tốc độ cho bản *Slowed / Sped Up / Nightcore*; hỗ trợ **bấm trực tiếp 1 dòng lời để đồng bộ ngay** kèm huy hiệu `~sync`, bộ nhớ đệm RAM LRU 24 bài + cache đĩa bền vững và tự lọc clip ngắn/mạng xã hội.
 
 ### 2. Thay thế OSD Windows gốc, Công cụ tập trung, Đa GPU & VPN tích hợp
@@ -72,7 +73,7 @@ Lăn con lăn chuột hoặc bấm vào dãy chấm dọc bên phải thanh khi 
 
 | Nhóm | Giao diện | Chức năng chính |
 | :--- | :--- | :--- |
-| **Thanh mở rộng** | **Media & Lyrics** | Điều khiển phát nhạc, thanh tua sóng, sân khấu lời bài hát 3 dòng (bấm 1 click để khớp nhịp), đổi thiết bị âm thanh & nguồn `1/N` |
+| **Thanh mở rộng** | **Media & Lyrics** | Điều khiển phát nhạc, thanh tua sóng, sân khấu lời bài hát 3 dòng (bấm 1 click để khớp nhịp), đổi thiết bị âm thanh, đổi app (`1/N`) & đổi tab trình duyệt thuần gốc (`1/N`) |
 | | **Hẹn giờ Tập trung** | Đồng hồ Pomodoro/đếm ngược tùy chỉnh `1s–24h` hỗ trợ gõ trực tiếp, nút `−`/`+` và lăn chuột |
 | | **Kệ tạm tệp** | Ghim tạm tệp bằng kéo-thả và kéo sang Explorer, trình duyệt, Zalo, Discord... |
 | | **Hiệu năng máy** | Theo dõi trực tiếp `%` CPU, RAM và toàn bộ GPU vật lý (iGPU + dGPU & VRAM) |
@@ -80,7 +81,7 @@ Lăn con lăn chuột hoặc bấm vào dãy chấm dọc bên phải thanh khi 
 | | **VPN tích hợp** | VPN Windows SSTP/L2TP độc lập, chế độ `AUTO` kiểm tra Steam/Workshop, chọn quốc gia & xem IP |
 | **OrbiBar Studio** | **Engine & Font** | Tần số quét (`Auto` / `30–500Hz`), chế độ RAM, VSync, khử răng cưa DirectWrite, chọn font & độ đậm |
 | | **Liquid Glass** | 4 kiểu kính (`Liquid`, `Crystal`, `Frosted`, `Smoked`), độ mờ, ánh viền, ánh sáng ảnh bìa & 8 màu nhấn |
-| | **Island Behavior** | Ngôn ngữ (`VI` / `EN` / `中文`), neo vị trí, tự ẩn mép trên, tỷ lệ (`85%–125%`), Lyrics, Chế độ lướt web + Chặn QC YT, Ẩn OSD Âm lượng/Độ sáng & Thông báo |
+| | **Island Behavior** | Ngôn ngữ (`VI` / `EN` / `中文`), neo vị trí, tự ẩn mép trên, tỷ lệ (`85%–125%`), Lyrics, Chế độ lướt web (bỏ clip ngắn), Ẩn OSD Âm lượng/Độ sáng & Thông báo |
 
 ---
 
@@ -119,7 +120,7 @@ Biên dịch Rust release với `LTO + opt-level="s" + strip`, hoàn toàn khôn
 *(Xem hướng dẫn chi tiết từng thao tác, phím tắt và xử lý sự cố tại [Hướng dẫn sử dụng Tiếng Việt](docs/USAGE.vi.md).)*
 - **Windows:**
   - Chạy trực tiếp `OrbiBar-*-windows-x64.exe` (portable) hoặc cài gói `OrbiBar-*-x64.msix`. Nếu Windows SmartScreen hiện cảnh báo trên bản cộng đồng chưa ký số, chọn **More info → Run anyway** (hoặc xem mã nguồn và tự build).
-  - **Cài Extension trình duyệt (Chặn QC YouTube & Cầu nối đa tab):** Mở `chrome://extensions` (hoặc `edge://extensions`), bật **Chế độ dành cho nhà phát triển** (*Developer mode*), chọn **Tải tiện ích đã giải nén** (*Load unpacked*) và trỏ vào thư mục [`browser-extension/`](browser-extension/) (hoặc giải nén `OrbiBar-Browser-Extension-*.zip`). Bật **`Chặn QC YT`** trong **OrbiBar Studio → Island Behavior → Chế độ lướt web**.
+  - **Extension trình duyệt tùy chọn (Shuffle/Repeat/Like web & Phụ đề YouTube):** Mở `chrome://extensions` (hoặc `edge://extensions`), bật **Chế độ dành cho nhà phát triển** (*Developer mode*), chọn **Tải tiện ích đã giải nén** (*Load unpacked*) và trỏ vào thư mục [`browser-extension/`](browser-extension/) (hoặc giải nén `OrbiBar-Browser-Extension-*.zip`).
 - **macOS:**
   - Mở file `.dmg` và kéo `OrbiBar.app` vào thư mục **Applications**. Nếu Gatekeeper chặn bản chưa Notarize, chạy lệnh `xattr -dr com.apple.quarantine /Applications/OrbiBar.app`.
 - **Linux:**
@@ -161,8 +162,8 @@ cargo build --release
 ```
 
 ```text
-Windows: target/release/dynamic-rust.exe  (hoặc ./packaging/build-msix.ps1 -Version 2.0.0.0)
-macOS:   ./packaging/build-macos-dmg.sh v2.0.0.0
+Windows: target/release/dynamic-rust.exe  (hoặc ./packaging/build-msix.ps1 -Version 2.0.1.0)
+macOS:   ./packaging/build-macos-dmg.sh v2.0.1
 Linux:   target/release/dynamic-rust
 ```
 

@@ -130,7 +130,7 @@ impl Default for AppConfig {
             show_sys_stats: false,
             show_media_in_idle: true,
             web_browsing_mode: false,
-            block_youtube_ads: true,
+            block_youtube_ads: false,
             show_lyrics: true,
             lyrics_show_icon: false,
             lyrics_idle_lines: 1,
@@ -224,9 +224,10 @@ pub fn config_file_path() -> &'static Path {
 }
 
 impl AppConfig {
-    /// Returns true when YouTube ad blocking should be active in the companion browser extension.
+    /// Temporarily disabled.
+    #[allow(dead_code)]
     pub fn youtube_adblock_active(&self) -> bool {
-        self.web_browsing_mode && self.block_youtube_ads
+        false
     }
 }
 

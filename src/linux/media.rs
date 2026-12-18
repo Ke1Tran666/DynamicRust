@@ -34,6 +34,8 @@ pub struct MediaInfo {
     pub can_like: bool,
     pub session_index: usize,
     pub session_count: usize,
+    pub playing_tab_index: usize,
+    pub playing_tab_count: usize,
 }
 
 impl PartialEq for MediaInfo {
@@ -57,6 +59,8 @@ impl PartialEq for MediaInfo {
             && self.can_like == other.can_like
             && self.session_index == other.session_index
             && self.session_count == other.session_count
+            && self.playing_tab_index == other.playing_tab_index
+            && self.playing_tab_count == other.playing_tab_count
     }
 }
 
@@ -77,6 +81,7 @@ pub enum MediaCommand {
     Previous,
     Seek(f64),
     SwitchSession(i32),
+    SwitchBrowserTab(i32),
     ToggleLike,
     ToggleShuffle,
     CycleRepeat,
@@ -641,6 +646,7 @@ fn execute_mpris_cmd(
                 *pinned_bus = None;
             }
         }
+        MediaCommand::SwitchBrowserTab(_) => {}
         MediaCommand::TogglePlay | MediaCommand::Next | MediaCommand::Previous => {
             let target = pinned_bus
                 .as_deref()
@@ -839,6 +845,8 @@ pub fn start_media_service(
                                     can_like: false,
                                     session_index: idx,
                                     session_count: players.len(),
+                                    playing_tab_index: 0,
+                                    playing_tab_count: 0,
                                 };
                                 break;
                             } else if players.len() > 1 && skip_bus.is_none() {
@@ -910,6 +918,8 @@ pub fn start_media_service(
                             can_like: false,
                             session_index: idx,
                             session_count: players.len(),
+                            playing_tab_index: 0,
+                            playing_tab_count: 0,
                         };
 
                         let is_real_browser_music = is_browser_bus(&bus)

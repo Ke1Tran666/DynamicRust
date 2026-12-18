@@ -52,6 +52,9 @@ use windows::Win32::UI::Accessibility::{
     UIA_TextControlTypeId, UIA_TogglePatternId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_SPACE,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, EnumWindows, FindWindowExW, GetClassNameW,
     GetForegroundWindow, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
@@ -1326,6 +1329,289 @@ pub fn inspect_browser_media_tab(
         }
     }
     (best_win.map(|(is_am, _)| is_am).unwrap_or(false), None)
+}
+
+unsafe fn is_uia_tab_playing_audio(
+    scanner: &UiaTabScanner,
+    tab_el: &IUIAutomationElement,
+    tab_lower: &str,
+) -> bool {
+    if tab_lower.contains("muted")
+        || tab_lower.contains("đã tắt tiếng")
+        || tab_lower.contains("已静音")
+    {
+        return false;
+    }
+    if tab_lower.contains("audio playing")
+        || tab_lower.contains("đang phát âm thanh")
+        || tab_lower.contains("playing audio")
+        || tab_lower.contains("playing sound")
+        || tab_lower.contains("phát âm thanh")
+        || tab_lower.contains("正在播放")
+    {
+        return true;
+    }
+    // Modern Chrome/Edge (including Vietnamese UI) expose the speaker icon as a child Button
+    // ("Mute tab" / "Tắt tiếng thẻ") inside the TabItem even when the tab Name omits the suffix.
+    let Ok(btn_cond) = scanner.uia.CreatePropertyCondition(
+        UIA_ControlTypePropertyId,
+        &VARIANT::from(UIA_ButtonControlTypeId.0),
+    ) else {
+        return false;
+    };
+    let Ok(buttons) = tab_el.FindAll(TreeScope_Descendants, &btn_cond) else {
+        return false;
+    };
+    let count = buttons.Length().unwrap_or(0);
+    for i in 0..count {
+        let Ok(btn) = buttons.GetElement(i) else {
+            continue;
+        };
+        let bname = btn
+            .CurrentName()
+            .ok()
+            .map(|b| b.to_string().to_lowercase())
+            .unwrap_or_default();
+        if bname.contains("unmute") || bname.contains("bật tiếng") || bname.contains("取消静音") {
+            return false;
+        }
+        if bname.contains("mute")
+            || bname.contains("tắt tiếng")
+            || bname.contains("audio")
+            || bname.contains("âm thanh")
+            || bname.contains("静音")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_known_media_tab_title(clean_tab_title: &str) -> bool {
+    let mut t = clean_tab_title.trim();
+    while let Some(rest) = t.strip_prefix('(') {
+        if let Some(close) = rest.find(')') {
+            let inside = rest[..close].trim();
+            if !inside.is_empty() && inside.bytes().all(|b| b.is_ascii_digit() || b == b'+') {
+                t = rest[close + 1..].trim_start();
+                continue;
+            }
+        }
+        break;
+    }
+    if t.is_empty() {
+        return false;
+    }
+    let low = t.to_lowercase();
+    if let Some(pos) = low.rfind(" - youtube music") {
+        return !t[..pos].trim().is_empty();
+    }
+    if let Some(pos) = low.rfind(" - youtube") {
+        let head = t[..pos].trim();
+        return !head.is_empty() && !head.eq_ignore_ascii_case("youtube");
+    }
+    if low.contains("apple music") || low.contains("music.apple.com") {
+        return !low.eq_ignore_ascii_case("apple music");
+    }
+    if low.contains("spotify") && (t.contains(" \u{2022} ") || t.contains(" \u{00B7} ")) {
+        return true;
+    }
+    if let Some(pos) = low
+        .rfind(" | soundcloud")
+        .or_else(|| low.rfind(" - soundcloud"))
+    {
+        return !t[..pos].trim().is_empty();
+    }
+    false
+}
+
+/// Scans all open windows of the target browser via UI Automation and returns all active
+/// media tabs (either currently playing audio OR paused on a known media site like YouTube,
+/// YT Music, Spotify Web, SoundCloud, Apple Music), ordered deterministically by `(hwnd, tab_index)`.
+pub fn scan_playing_browser_tabs(raw_app_id: &str, app_name: &str) -> Vec<BrowserTabHint> {
+    let browser_exes = expected_browser_exes(raw_app_id, app_name);
+    if browser_exes.is_empty() {
+        return Vec::new();
+    }
+    let mut wins = Vec::with_capacity(8);
+    let mut tmp_cache = HashMap::new();
+    collect_browser_windows(&mut wins, &mut tmp_cache);
+    let mut matching_wins: Vec<HWND> = wins
+        .into_iter()
+        .filter(|&h| {
+            window_exe_name(h)
+                .map(|e| browser_exes.contains(&e.as_str()))
+                .unwrap_or(false)
+        })
+        .collect();
+    if matching_wins.is_empty() {
+        return Vec::new();
+    }
+    matching_wins.sort_by_key(|h| h.0 as isize);
+
+    let Some(scanner) = UiaTabScanner::new() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    unsafe {
+        for hwnd in matching_wins {
+            let Ok(root_el) = scanner.uia.ElementFromHandle(hwnd) else {
+                continue;
+            };
+            let Some((tabs, use_cached)) = find_browser_tab_items(&scanner, &root_el) else {
+                continue;
+            };
+            let len = tabs.Length().unwrap_or(0);
+            for i in 0..len {
+                let Ok(tab_el) = tabs.GetElement(i) else {
+                    continue;
+                };
+                let Some(name_str) = tab_item_name(&tab_el, use_cached) else {
+                    continue;
+                };
+                let tab_lower = name_str.to_lowercase();
+                let clean_title = strip_browser_suffix(&name_str);
+                let is_media_tab = is_known_media_tab_title(&clean_title)
+                    || is_uia_tab_playing_audio(&scanner, &tab_el, &tab_lower);
+                if !is_media_tab {
+                    continue;
+                }
+                let is_spotify_web = tab_lower.contains("spotify")
+                    || clean_title.contains(" \u{2022} ")
+                    || clean_title.contains(" \u{00B7} ");
+                out.push(BrowserTabHint {
+                    hwnd: hwnd.0 as isize,
+                    tab_index: Some(i as usize),
+                    tab_title: clean_title,
+                    video_id: None,
+                    is_spotify_web,
+                });
+            }
+        }
+    }
+    out
+}
+
+unsafe fn focus_browser_tab_hint_sync(hint: &BrowserTabHint) -> bool {
+    let hwnd = HWND(hint.hwnd as *mut _);
+    if hint.hwnd == 0 {
+        return false;
+    }
+    let Some(scanner) = UiaTabScanner::new() else {
+        return false;
+    };
+    let Ok(root_el) = scanner.uia.ElementFromHandle(hwnd) else {
+        return false;
+    };
+    let Some((tabs, use_cached)) = find_browser_tab_items(&scanner, &root_el) else {
+        return false;
+    };
+    let len = tabs.Length().unwrap_or(0);
+    let mut chosen: Option<IUIAutomationElement> = None;
+    let target_lower = hint.tab_title.trim().to_lowercase();
+    if let Some(idx) = hint.tab_index {
+        if (idx as i32) < len {
+            if let Ok(el) = tabs.GetElement(idx as i32) {
+                let name_ok = tab_item_name(&el, use_cached)
+                    .map(|n| {
+                        let nl = strip_browser_suffix(&n).to_lowercase();
+                        target_lower.is_empty()
+                            || nl == target_lower
+                            || nl.contains(&target_lower)
+                            || target_lower.contains(&nl)
+                    })
+                    .unwrap_or(false);
+                if name_ok {
+                    chosen = Some(el);
+                }
+            }
+        }
+    }
+    if chosen.is_none() && !target_lower.is_empty() {
+        for i in 0..len {
+            if let Ok(el) = tabs.GetElement(i) {
+                if let Some(n) = tab_item_name(&el, use_cached) {
+                    let nl = strip_browser_suffix(&n).to_lowercase();
+                    if nl == target_lower
+                        || nl.contains(&target_lower)
+                        || target_lower.contains(&nl)
+                    {
+                        chosen = Some(el);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(tab_el) = chosen {
+        let was_minimized = IsIconic(hwnd).as_bool();
+        bring_window_to_front(hwnd);
+        if was_minimized {
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        let _ = activate_uia_tab(&tab_el);
+        return true;
+    }
+    false
+}
+
+/// Switches the browser directly to the target media tab (keeping its current play/pause state).
+pub fn switch_to_browser_tab_hint(hint: BrowserTabHint) {
+    let _ = std::thread::Builder::new()
+        .name("media-tab-switch".to_string())
+        .stack_size(256 * 1024)
+        .spawn(move || unsafe {
+            let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+            let _ = focus_browser_tab_hint_sync(&hint);
+            if com_ok {
+                CoUninitialize();
+            }
+        });
+}
+
+/// Switches to a paused browser media tab and triggers playback (`K` on YouTube, `Space` elsewhere)
+/// so the browser immediately starts playing that tab and updates Windows SMTC.
+pub fn play_browser_tab_hint(hint: BrowserTabHint) {
+    let _ = std::thread::Builder::new()
+        .name("media-tab-play".to_string())
+        .stack_size(256 * 1024)
+        .spawn(move || unsafe {
+            let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+            if focus_browser_tab_hint_sync(&hint) {
+                std::thread::sleep(Duration::from_millis(90));
+                let low = hint.tab_title.to_lowercase();
+                let vk = if low.contains("youtube") {
+                    VIRTUAL_KEY(0x4B) // 'K' toggles YouTube / YT Music playback without scrolling
+                } else {
+                    VK_SPACE
+                };
+                let inputs = [
+                    INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: vk,
+                                ..Default::default()
+                            },
+                        },
+                    },
+                    INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: vk,
+                                dwFlags: KEYEVENTF_KEYUP,
+                                ..Default::default()
+                            },
+                        },
+                    },
+                ];
+                let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+            }
+            if com_ok {
+                CoUninitialize();
+            }
+        });
 }
 
 /// Double-click / tab-switch helper: focuses the desktop/UWP music app OR switches a browser

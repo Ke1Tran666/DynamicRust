@@ -2,16 +2,16 @@
   <b>English</b> · <a href="USAGE.vi.md">Tiếng Việt</a> · <a href="../README.md">Back to README</a>
 </p>
 
-# DynamicRust Usage Guide
+# OrbiBar Usage Guide
 
-A complete guide to installing, controlling, and customizing every feature in **DynamicRust** across **Windows 10/11, macOS, and Linux**.
+A complete guide to installing, controlling, and customizing every feature in **OrbiBar** across **Windows 10/11, macOS, and Linux**.
 
 > **Contents**
 > 1. [Launch & Basic Controls](#1-launch--basic-controls)
-> 2. [6 Expanded Island Views](#2-6-expanded-island-views)
+> 2. [6 Expanded Bar Views](#2-6-expanded-bar-views)
 > 3. [Top-Right Utility Buttons](#3-top-right-utility-buttons)
-> 4. [Settings Studio Reference](#4-settings-studio-reference)
-> 5. [Browser Extension (Multi-Tab Bridge & YouTube AdBlock)](#5-browser-extension-multi-tab-bridge--youtube-adblock)
+> 4. [OrbiBar Studio Reference](#4-orbibar-studio-reference)
+> 5. [Optional Browser Extension (OrbiBar Media Bridge)](#5-optional-browser-extension-orbibar-media-bridge)
 > 6. [Config Paths & Quick Troubleshooting](#6-config-paths--quick-troubleshooting)
 
 ---
@@ -19,37 +19,40 @@ A complete guide to installing, controlling, and customizing every feature in **
 ## 1. Launch & Basic Controls
 
 ### Starting the App
-- **Windows:** Run `DynamicRust-*-windows-x64.exe` directly (portable, no installer needed) or install the `.msix` package.
-- **macOS:** Open the `.dmg` and drag `Rustamic.app` to **Applications**. On first launch if Gatekeeper warns on unsigned builds, right-click → **Open** (or run `xattr -dr com.apple.quarantine /Applications/Rustamic.app`).
-- **Linux:** Extract the `.tar.gz` archive and run `./rustamic` (`chmod +x rustamic`).
+- **Windows:** Run `OrbiBar-*-windows-x64.exe` directly (portable, no installer needed) or install the `OrbiBar-*-x64.msix` package.
+- **macOS:** Open the `.dmg` and drag `OrbiBar.app` to **Applications**. On first launch if Gatekeeper warns on unsigned builds, right-click → **Open** (or run `xattr -dr com.apple.quarantine /Applications/OrbiBar.app`).
+- **Linux:** Extract the `.tar.gz` archive and run `./orbibar` (`chmod +x orbibar`).
 
 ### Quick Interaction Cheat Sheet
 
 | Action | Result |
 | :--- | :--- |
-| **Hover over the Island** | Smoothly expands the interactive control panel |
+| **Hover over the bar** | Smoothly expands the interactive control panel |
 | **Move cursor outside** | Collapses back to the compact pill (unless pinned) |
-| **Double-click Island / click album art** | Jumps directly to the playing app or active browser media tab |
+| **Double-click bar / click album art** | Jumps directly to the playing app or active browser media tab |
 | **Middle-click** | Quick Play / Pause |
 | **Scroll wheel while collapsed** (or on volume slider) | Adjusts system volume |
 | **Scroll wheel while expanded** | Cycles across the 6 expanded views |
-| **Scroll wheel over the `1/N` source switcher** | Switches between active media apps and browser tabs |
-| **Drag empty area on Island** | Reposition anywhere or drag onto the Windows taskbar to auto-dock (hold **`Shift`** to bypass magnetic snap) |
+| **Click / scroll the `1/N` source switcher** | Switches between active desktop media apps (Spotify, browsers, VLC, etc.) |
+| **Click / scroll the `1/N` browser tab pill** | Switches directly between playing and paused media tabs in the active Windows browser |
+| **Click a previous/next lyric line** | Instantly snaps & saves per-song lyric sync offset to the live playback clock |
+| **Drag empty area on bar** | Reposition anywhere or drag onto the Windows taskbar to auto-dock (hold **`Shift`** to bypass magnetic snap) |
 | **Hold `Ctrl` + hover** | Temporary click-through to windows underneath |
-| **Right-click tray icon** | Show/Hide Island, open **Settings Studio**, or **Quit** |
+| **Right-click tray icon** | Show/Hide OrbiBar, open **OrbiBar Studio**, or **Quit** |
 
 ---
 
-## 2. 6 Expanded Island Views
+## 2. 6 Expanded Bar Views
 
-When the Island is expanded, **scroll the mouse wheel** or click the **vertical dot rail** on the right edge to switch views:
+When the bar is expanded, **scroll the mouse wheel** or click the **vertical dot rail** on the right edge to switch views:
 
 ### 1. Media & Live Synced Lyrics
 - Automatically connects to **Spotify**, **YouTube / YouTube Music**, **Apple Music**, **SoundCloud**, **VLC**, and any SMTC/MPRIS player.
 - Control **Play/Pause**, **Previous/Next**, interactive wavy seekbar, **Shuffle**, **Repeat**, and **Like**.
 - **Quick Audio Output Switcher:** Click the **speaker/headphone** icon in the top-right bar (visible only on the Media view) to switch between Speakers, Headphones, Monitors, and Bluetooth devices in one click.
-- **Multi-Source Switcher (`1/N`):** Click or scroll over the `1/N` pill to switch across desktop players and individual browser media tabs (when the Browser Extension is installed). You can also focus or close the active browser media tab directly from the Island.
-- **Live Synced Lyrics:** Automatically fetches beat-synced lyrics with SponsorBlock MV intro alignment, 24-track instant RAM LRU cache, wired/Bluetooth offsets, per-song offsets, and automatic filtering of social clips/Shorts.
+- **Multi-App Switcher (`1/N`):** Click or scroll over the source switcher to cycle across desktop apps and browsers.
+- **Native Browser Tab Switcher (`1/N`, Zero Extension Required):** When your active Windows browser has 2 or more open media tabs (audio-playing or paused tabs on **YouTube, YouTube Music, Spotify Web, SoundCloud, Apple Music**), a stacked-tab **`1/N`** pill appears beside the artist line. Click or scroll over it to cycle tabs with instant cached track/artwork previews; press **Play** while previewing a paused tab to jump directly to that tab and start playback (`K` on YouTube / YT Music, `Space` elsewhere).
+- **Live Synced Lyrics & 1-Click Line Sync:** Queries **Unison**, **LRCLIB**, and **NetEase Cloud Music**, cross-aligns LRC timelines with YouTube captions (when the extension is installed) and SponsorBlock MV intros, caches 24 tracks in RAM for instant switching, and supports **clicking any previous/next lyric line** (or scrolling over the lyrics stage) to lock per-song sync immediately (an amber `~sync` badge appears whenever timeline confidence is uncertain).
 
 ### 2. Customizable Focus Timer (`1s – 24h`)
 - Choose quick presets (`5m` / `15m` / `25m`) or **set any custom duration from 1 second to 24 hours**:
@@ -88,49 +91,50 @@ When the Island is expanded, **scroll the mouse wheel** or click the **vertical 
   - Locks the Island in place to prevent accidental drags.
   - When docked inside the **Windows Taskbar** and locked, automatically detects existing taskbar widgets (Clock, Battery, Mic/Camera privacy, CPU/RAM) and hides duplicates on the Island. Unlocking or dragging out of the taskbar restores them immediately.
 - **Audio Output:** Quick-switches the active output device (shown exclusively on the Media view).
-- **Settings Studio (`⚙`):** Opens the live customization window.
+- **OrbiBar Studio (`⚙`):** Opens the live customization window.
 
 ---
 
-## 4. Settings Studio Reference
+## 4. OrbiBar Studio Reference
 
-Click **⚙** inside the expanded Island (or right-click the tray icon → **Settings Studio**). Every numeric control supports both **slider dragging** and **clicking the value to type exact numbers**.
+Click **⚙** inside the expanded bar (or right-click the tray icon → **OrbiBar Studio**). Every numeric control supports both **slider dragging** and **clicking the value to type exact numbers**.
 
 | Tab | Key Settings |
 | :--- | :--- |
 | **Engine & Font** | Target Refresh Rate (`Auto` or `30–500Hz`), Hit-Test Rate, RAM Mode (`Ultra-Low` / `Balanced` / `Perf`), Animation Speed, VSync, Reduce Motion, Live FPS, Font Family (`Inter`, `Plus Jakarta Sans`, `Segoe UI Variable Text`, or any installed font), Scale, Weight & DirectWrite Rendering |
 | **Liquid Glass** | 4 Glass Presets (`Liquid`, `Crystal`, `Frosted`, `Smoked`), Glass Opacity, Specular Rim, Soft Drop Shadow, Album-Art Ambient Glow, and 8 Accent Colors |
-| **Island Behavior** | Language (**English / Tiếng Việt / 中文**), Docking & **Magnetic Auto-Snap**, **Auto-Hide at Top Edge**, Hover Delay & Collapse Timing, Vector Scale (`85%–125%`), **Live Synced Lyrics**, **Web Browsing Mode + YT AdBlock**, Idle Clock, Battery, CPU/RAM/GPU Telemetry, Camera/Mic Privacy Dots, Notifications & Hide Native Windows Popups, Fullscreen Auto-Hide, Ctrl Click-Through, Ghost Mode (hide from screen capture/OBS), Start with Windows, Reset All |
+| **Island Behavior** | Language (**English / Tiếng Việt / 中文**), Docking & **Magnetic Auto-Snap**, **Auto-Hide at Top Edge**, Hover Delay & Collapse Timing, Vector Scale (`85%–125%`), **Live Synced Lyrics**, **Web Browsing Mode** (auto-ignore TikTok, Reels, Shorts), **Hide Windows Volume / Brightness Flyout**, Idle Clock, Battery, CPU/RAM/GPU Telemetry, Camera/Mic Privacy Dots, Notifications & Hide Native Windows Popups, Fullscreen Auto-Hide, Ctrl Click-Through, Ghost Mode (hide from screen capture/OBS), Start with Windows (`StartupTask` on MSIX / Registry on portable), Reset All |
 
 ---
 
-## 5. Browser Extension (Multi-Tab Bridge & YouTube AdBlock)
+## 5. Optional Browser Extension (OrbiBar Media Bridge)
 
-The optional companion extension **Rustamic Media Bridge** (`browser-extension/`, v1.2.0) unlocks:
-- **Multi-Tab Media Isolation:** Tracks individual media tabs across **YouTube, YouTube Music, Facebook, Spotify Web, and SoundCloud** with instant tab switching (`1/N`), tab focus/close controls, and Primary/Standby coordination across multiple browser profiles.
-- **YouTube & YouTube Music AdBlock:** 3-layer ad blocking (strips player ad metadata, hides cosmetic banner/feed ads, and auto-mutes/fast-forwards any server-side ad fallback while restoring your exact volume and playback speed).
+Multi-tab browser media switching works natively on Windows without any extension. Installing the optional companion extension **OrbiBar Media Bridge** (`browser-extension/`) additionally unlocks:
 - **Live Shuffle, Repeat & Like Sync:** Real-time control on YouTube, YouTube Music, SoundCloud, and Spotify Web (including Free accounts).
+- **YouTube Caption Cross-Alignment:** Streams YouTube manual/ASR captions over localhost (`127.0.0.1:27184`) so OrbiBar can automatically align LRC lyrics across MV intros, skits, and tempo differences.
+
+*(Note: The in-app YouTube AdBlock toggle is temporarily disabled in `v2.0.1`.)*
 
 ### Installation (Chrome / Edge / Brave / Cốc Cốc)
-1. Download and extract `Rustamic-Browser-Extension-*.zip` from Releases (or use the `browser-extension/` folder from this repository).
+1. Download and extract `OrbiBar-Browser-Extension-*.zip` from Releases (or use the `browser-extension/` folder from this repository).
 2. Open `chrome://extensions` (Chrome) or `edge://extensions` (Edge).
 3. Enable **Developer mode** in the top-right corner.
 4. Click **Load unpacked** and select the `browser-extension` folder.
-5. In DynamicRust, open **⚙ Settings Studio → Island Behavior → Web Browsing Mode** and enable **`YT AdBlock`**.
-6. Click the extension icon to verify **Connected** (plus active tab count / Primary or Standby status) and **YouTube AdBlock: ON**, then press `F5` on any already-open YouTube tab.
+5. Click the extension icon to verify **Connected**, then refresh any open YouTube/Spotify Web tab.
 
 ---
 
 ## 6. Config Paths & Quick Troubleshooting
 
 ### Configuration & Lyrics Cache Locations
-- **Windows:** `%APPDATA%\DynamicRust\`
+- **Windows:** `%APPDATA%\DynamicRust\` *(preserved for seamless upgrades)*
 - **macOS:** `~/Library/Application Support/DynamicRust/`
 - **Linux:** `~/.config/DynamicRust/`
 
 ### Quick Troubleshooting
-- **Extension shows `Offline`:** Make sure `DynamicRust` is running, then click **Reconnect** inside the extension popup.
-- **Enabled `YT AdBlock` but an already-open YouTube tab still shows ads:** Press **`F5`** once on that YouTube tab so the `document_start` script attaches to the fresh player instance.
-- **Notifications not appearing in the Notifications view:** Check that **Notifications** is enabled in **Settings Studio → Island Behavior**, and verify Windows Notification access permissions are enabled.
+- **Extension shows `Offline`:** Make sure **OrbiBar** is running, then click **Reconnect** inside the extension popup.
+- **Browser tab switcher (`1/N`) doesn't appear:** Make sure at least 2 media tabs (audio-playing or paused YouTube / YT Music / Spotify Web / SoundCloud / Apple Music tabs) are open in the active Windows browser.
+- **Lyrics feel slightly early/late on a music video:** Click the line currently being sung on the expanded lyrics stage to snap sync in 1 click, or scroll over the lyrics stage to nudge by `±0.5s`.
+- **Notifications not appearing in the Notifications view:** Check that **Notifications** is enabled in **OrbiBar Studio → Island Behavior**, and verify Windows Notification access permissions are enabled.
 - **VPN relay connected but Steam/Workshop shows blocked:** Click the **Steam status pill** inside the VPN panel to re-check or automatically rotate to a clean relay.
-- **Reset everything to defaults:** Open **Settings Studio → Island Behavior → Reset** at the bottom.
+- **Reset everything to defaults:** Open **OrbiBar Studio → Island Behavior → Reset** at the bottom.
