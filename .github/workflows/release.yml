@@ -5,6 +5,15 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      publish_msstore:
+        description: "Publish MSIX to Microsoft Store"
+        type: boolean
+        default: false
+      msstore_no_commit:
+        description: "Keep Microsoft Store submission as draft (--noCommit)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -42,7 +51,13 @@ jobs:
       - name: Build Microsoft Store MSIX
         shell: pwsh
         run: |
-          $ver = if ($env:GITHUB_REF_NAME -match '^v(\d+)\.(\d+)\.(\d+)') { "$($Matches[1]).$($Matches[2]).$($Matches[3]).0" } else { "1.0.0.0" }
+          if ($env:GITHUB_REF_NAME -match '^v(\d+)\.(\d+)\.(\d+)') {
+            $ver = "$($Matches[1]).$($Matches[2]).$($Matches[3]).0"
+          } elseif ((Get-Content Cargo.toml -Raw) -match '(?m)^version\s*=\s*"(\d+)\.(\d+)\.(\d+)"') {
+            $ver = "$($Matches[1]).$($Matches[2]).$($Matches[3]).0"
+          } else {
+            $ver = "1.0.0.0"
+          }
           ./packaging/build-msix.ps1 -Version $ver -SkipBuild
           Copy-Item "dist/OrbiBar_$($ver)_x64.msix" "OrbiBar-$($ver)-x64.msix"
 
@@ -163,3 +178,84 @@ jobs:
           body_path: release-notes.md
           files: release-assets/*
           generate_release_notes: false
+
+  publish-msstore:
+    if: >-
+      (startsWith(github.ref, 'refs/tags/v') && needs.build-windows.result == 'success') ||
+      (github.event_name == 'workflow_dispatch' && inputs.publish_msstore == true && needs.build-windows.result == 'success')
+    needs: [build-windows]
+    runs-on: windows-latest
+    steps:
+      - name: Check Microsoft Store credentials
+        id: creds
+        shell: pwsh
+        env:
+          MSSTORE_TENANT_ID: ${{ secrets.MSSTORE_TENANT_ID }}
+          MSSTORE_SELLER_ID: ${{ secrets.MSSTORE_SELLER_ID }}
+          MSSTORE_CLIENT_ID: ${{ secrets.MSSTORE_CLIENT_ID }}
+          MSSTORE_CLIENT_SECRET: ${{ secrets.MSSTORE_CLIENT_SECRET }}
+          MSSTORE_APP_ID: ${{ secrets.MSSTORE_APP_ID }}
+        run: |
+          $missing = @()
+          foreach ($name in @('MSSTORE_TENANT_ID', 'MSSTORE_SELLER_ID', 'MSSTORE_CLIENT_ID', 'MSSTORE_CLIENT_SECRET', 'MSSTORE_APP_ID')) {
+            if ([string]::IsNullOrWhiteSpace((Get-Item "env:$name" -ErrorAction SilentlyContinue).Value)) {
+              $missing += $name
+            }
+          }
+          if ($missing.Count -gt 0) {
+            Write-Host "::notice::Skipping Microsoft Store publish. Missing GitHub Secrets: $($missing -join ', ')"
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "configured=false"
+          } else {
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "configured=true"
+          }
+
+      - name: Download Windows MSIX artifact
+        if: steps.creds.outputs.configured == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: release-windows
+          path: msstore-assets
+
+      - name: Setup Microsoft Store Developer CLI
+        if: steps.creds.outputs.configured == 'true'
+        uses: microsoft/microsoft-store-apppublisher@v1.4
+
+      - name: Configure Microsoft Store CLI credentials
+        if: steps.creds.outputs.configured == 'true'
+        shell: pwsh
+        env:
+          MSSTORE_TENANT_ID: ${{ secrets.MSSTORE_TENANT_ID }}
+          MSSTORE_SELLER_ID: ${{ secrets.MSSTORE_SELLER_ID }}
+          MSSTORE_CLIENT_ID: ${{ secrets.MSSTORE_CLIENT_ID }}
+          MSSTORE_CLIENT_SECRET: ${{ secrets.MSSTORE_CLIENT_SECRET }}
+        run: |
+          msstore reconfigure `
+            --tenantId "$env:MSSTORE_TENANT_ID" `
+            --sellerId "$env:MSSTORE_SELLER_ID" `
+            --clientId "$env:MSSTORE_CLIENT_ID" `
+            --clientSecret "$env:MSSTORE_CLIENT_SECRET"
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+
+      - name: Publish MSIX to Microsoft Store
+        if: steps.creds.outputs.configured == 'true'
+        shell: pwsh
+        env:
+          MSSTORE_APP_ID: ${{ secrets.MSSTORE_APP_ID }}
+          MSSTORE_NO_COMMIT: ${{ inputs.msstore_no_commit == true || vars.MSSTORE_NO_COMMIT == 'true' }}
+        run: |
+          $msix = Get-ChildItem -Path "msstore-assets" -Filter "*.msix" | Select-Object -First 1
+          if (-not $msix) {
+            throw "No .msix package found in msstore-assets/"
+          }
+          Write-Host "Publishing $($msix.Name) to Microsoft Store (AppId: $env:MSSTORE_APP_ID)..."
+          $argsList = @("publish", $msix.FullName, "--appId", $env:MSSTORE_APP_ID, "--replacePackages")
+          if ($env:MSSTORE_NO_COMMIT -eq "true") {
+            Write-Host "Draft mode enabled (--noCommit)."
+            $argsList += "--noCommit"
+          }
+          & msstore @argsList
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
