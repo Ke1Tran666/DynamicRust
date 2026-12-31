@@ -47,7 +47,7 @@ Phần lớn widget desktop hiện nay đều đóng gói kèm Chromium hoặc W
 ## OrbiBar làm được gì?
 
 ### 1. Điều khiển Media, Chuyển tab trình duyệt thuần gốc & Lời bài hát thế hệ mới
-- **Điều khiển nhạc đa nguồn:** Hỗ trợ **Spotify** (có nút Yêu thích OAuth 2.0 PKCE), **YouTube / YouTube Music**, **Apple Music** (hỗ trợ Shuffle/Repeat qua Windows UIA), **SoundCloud** và **VLC** — tự nhuộm màu Liquid Glass theo ảnh bìa, thanh tua dạng sóng tương tác, hiệu ứng sóng nhạc WASAPI loopback theo thời gian thực, đổi loa/tai nghe trong 1 click và lăn chuột đổi nguồn phát (`1/N`).
+- **Điều khiển nhạc đa nguồn & Trộn âm lượng từng ứng dụng:** Hỗ trợ **Spotify** (OAuth 2.0 PKCE đa nền tảng), **YouTube / YouTube Music**, **Apple Music** (hỗ trợ Shuffle/Repeat qua Windows UIA), **SoundCloud** và **VLC** — tự nhuộm màu Liquid Glass theo ảnh bìa, thanh tua sóng tương tác, sóng nhạc WASAPI loopback, cửa sổ **Thiết bị đầu ra & Mixer âm lượng từng app** (Windows Core Audio & Linux PulseAudio/PipeWire), lăn chuột đổi nguồn (`1/N`) và **thanh mở nhanh nguồn nhạc khi nghỉ** (YouTube, YT Music, Spotify, SoundCloud, Zing MP3).
 - **Chuyển tab Media trình duyệt thuần gốc (Không cần cài Extension):** Tự quét các cửa sổ trình duyệt Windows qua UI Automation để nhận diện cả tab đang phát tiếng lẫn tab media đang tạm dừng (**YouTube, YouTube Music, Spotify Web, SoundCloud, Apple Music**). Bấm hoặc lăn chuột trên nút **`1/N`** (biểu tượng tab xếp chồng) ngay cạnh tên ca sĩ để đổi tab tức thì, xem trước tên bài & ảnh bìa đã cache của tab đang dừng, và bấm **Phát** để nhảy sang tab đó và phát ngay (`K` trên YouTube, `Space` trên trang khác).
 - **Extension tùy chọn OrbiBar Media Bridge ([`browser-extension/`](browser-extension/)):** Tiện ích Manifest V3 viết thuần Vanilla JS qua localhost (`127.0.0.1:27184`) giúp đồng bộ **Shuffle, Repeat, Like** theo thời gian thực trên trình phát web (kể cả Spotify Web miễn phí) và đẩy phụ đề YouTube để căn khớp lời bài hát. *(Công tắc Chặn QC YouTube trong app đang tạm tắt; **Chế độ lướt web** tập trung tự bỏ qua clip ngắn TikTok, Reels, Shorts.)*
 - **Lời bài hát căn khớp phụ đề YouTube & Đồng bộ 1-Click:** Truy vấn **Unison**, **LRCLIB** và **NetEase Cloud Music**, tự đối chiếu mốc thời gian LRC với phụ đề YouTube (thủ công/ASR) theo đúng `video_id` kết hợp **SponsorBlock** và tự khớp tốc độ cho bản *Slowed / Sped Up / Nightcore*; hỗ trợ **bấm trực tiếp 1 dòng lời để đồng bộ ngay** kèm huy hiệu `~sync`, bộ nhớ đệm RAM LRU 24 bài + cache đĩa bền vững và tự lọc clip ngắn/mạng xã hội.
@@ -56,10 +56,10 @@ Phần lớn widget desktop hiện nay đều đóng gói kèm Chromium hoặc W
 - **Ẩn popup Âm lượng & Độ sáng mặc định của Windows:** Bắt phím âm lượng phần cứng qua low-level hook không nghẽn (`0%` CPU khi nghỉ) và ẩn chọn lọc popup OSD mặc định của Windows để **OrbiBar** hiển thị thanh Liquid Glass duy nhất.
 - **Hẹn giờ tập trung tùy chỉnh (`1 giây – 24 giờ`):** Có sẵn các mốc nhanh hoặc gõ trực tiếp bất kỳ thời lượng nào (`10`, `1.5`, `12:30`, `1:30:00`, `45s`, `1h30m`), nút tăng/giảm `−`/`+`, lăn chuột chỉnh trực tiếp, hiển thị `H:MM:SS` và tự lưu cấu hình.
 - **Kệ tạm tệp (File Drop Shelf):** Kéo thả tệp vào thanh để ghim tạm và kéo ngược ra thả sang ứng dụng khác qua OLE kéo-thả gốc.
-- **Giám sát hiệu năng đa GPU (Multi-GPU):** Nhận diện toàn bộ GPU vật lý (iGPU + dGPU rời) qua DXGI + Windows PDH (`%` tải & dung lượng VRAM Dedicated/Shared) cùng thông số CPU và RAM trực tiếp.
+- **Giám sát Multi-GPU, Nhiệt độ & Tốc độ mạng:** Hiển thị trực tiếp CPU, RAM, **tốc độ tải xuống/tải lên (`↓ / ↑`)**, **nhiệt độ GPU (`°C`)** và toàn bộ GPU vật lý (iGPU + dGPU) trên **Windows** (DXGI/PDH + `nvml.dll`), **Linux** (`nvidia-smi` + DRM sysfs + `/proc/net/dev`) và **macOS** (`ioreg IOAccelerator` + `netstat`), kèm nút mở nhanh Task Manager / System Monitor.
 - **Trung tâm Thông báo & Ẩn popup Windows gốc:** Lưu lịch sử 25 thông báo kèm chấm chưa đọc, bấm để mở thẳng app/tab nguồn, xóa từng mục hoặc **Xóa hết** đồng bộ trực tiếp với Windows Action Center, và chặn hiện trùng popup toast mặc định của Windows.
-- **VPN tích hợp độc lập (Windows):** Không cần cài phần mềm VPN bên thứ ba — chạy trực tiếp qua giao thức SSTP/L2TP có sẵn của Windows (`rasdial`) với danh sách server VPNGate trực tiếp, chế độ `AUTO` tự kiểm tra khả năng truy cập **Steam Store & Workshop (DNS `1.1.1.1`)**, tự động đổi server dự phòng nếu bị chặn, hiện trạng thái Steam trực tiếp trên UI, chọn thủ công theo Quốc gia/IP và hiển thị IP công khai.
-- **Neo vị trí thông minh, Gắn Taskbar & Chuẩn khởi động Microsoft Store:** Kéo thả tự do có hít từ tính (*Magnetic Auto-Snap*, giữ `Shift` để tắt), tự ẩn sát mép trên màn hình, chế độ **Ghim mở rộng**, giữ **`Ctrl` + rê chuột** để bấm xuyên, tự gắn `taskbar-left`, và tự động dùng **WinRT `StartupTask`** khi cài bản MSIX (vẫn hỗ trợ Registry `Run` cho bản portable `.exe`).
+- **VPN tích hợp đa nền tảng (Windows, Linux & macOS):** Danh sách server VPNGate trực tiếp, chế độ `AUTO` kiểm tra **Steam Store & Workshop (DNS `1.1.1.1`)**, tự đổi server dự phòng nếu bị chặn, hiện trạng thái Steam & IP công khai — chạy qua SSTP/L2TP (`rasdial`) trên Windows, `nmcli`/`openvpn` trên Linux và `scutil`/Homebrew `openvpn` trên macOS.
+- **Tùy biến thứ tự trang, Gắn Taskbar & Chuẩn Microsoft Store:** Sắp xếp thứ tự hoặc ẩn/hiện từng trang mở rộng trong **OrbiBar Studio**, kéo thả tự hít (*Magnetic Auto-Snap*, giữ `Shift` để tắt), tự ẩn mép trên, **Ghim mở rộng**, **`Ctrl` + rê chuột** bấm xuyên, tự gắn `taskbar-left`, và tự động dùng **WinRT `StartupTask`** trên bản MSIX (vẫn hỗ trợ Registry `Run` cho bản portable `.exe`).
 
 | Giao diện Liquid Glass mở rộng | Thanh thu gọn khi nghỉ (Ảnh bìa · EQ · Đồng hồ) |
 | :---: | :---: |
@@ -162,8 +162,8 @@ cargo build --release
 ```
 
 ```text
-Windows: target/release/dynamic-rust.exe  (hoặc ./packaging/build-msix.ps1 -Version 2.0.1.0)
-macOS:   ./packaging/build-macos-dmg.sh v2.0.1
+Windows: target/release/dynamic-rust.exe  (hoặc ./packaging/build-msix.ps1 -Version 2.1.0.0)
+macOS:   ./packaging/build-macos-dmg.sh v2.1.0
 Linux:   target/release/dynamic-rust
 ```
 

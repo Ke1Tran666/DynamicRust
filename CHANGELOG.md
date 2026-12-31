@@ -4,6 +4,26 @@ All notable changes in this custom fork of **DynamicRust** (based on upstream **
 
 > For upstream history prior to `v1.7.2`, see [AndrewQng/DynamicRust CHANGELOG.md](https://github.com/AndrewQng/DynamicRust/blob/main/CHANGELOG.md).
 
+## [v2.1.0] - 2026-12-31
+
+### Added
+- **Per-App Volume Mixer (`src/audio.rs`, `src/linux/audio.rs`, `src/macos/audio.rs`, `src/ui.rs`, `src/win_app.rs`, `src/linux/app.rs`, `src/macos/app.rs`, `src/i18n.rs`)**:
+  - Upgraded the audio popup inside the expanded Media panel with **Output** and **App Mixer** tabs for per-application volume sliders and mute toggles.
+  - Native Windows Core Audio session mixing (`IAudioSessionManager2` / `ISimpleAudioVolume`) with friendly app names, and native Linux PulseAudio/PipeWire per-app sink-input mixing via `pactl`.
+- **Customizable Expanded Pages — Reorder & Toggle Visibility (`src/config.rs`, `src/ui.rs`, `src/i18n.rs`)**:
+  - Added `expanded_panels_order` and `disabled_expanded_panels` controls in **OrbiBar Studio → Island Behavior** (`EN` / `VI` / `中文`) to reorder (`▲` / `▼`) or hide/show individual expanded views while always keeping at least one active page.
+- **Upgraded System Monitor: Network Speed, GPU Temperature & 1-Click Task Manager (`src/system.rs`, `src/linux/system.rs`, `src/macos/system.rs`, `src/ui.rs`, `src/win_app.rs`, `src/linux/app.rs`, `src/macos/app.rs`)**:
+  - Added live **Network Download / Upload (`↓` / `↑`)** throughput readouts and logarithmic bars across Windows (PDH), Linux (`/proc/net/dev`), and macOS (`netstat -ibn`).
+  - Added live **GPU Temperature (`°C`)** with thermal highlight (`≥ 82°C`) via zero-subprocess `nvml.dll` on Windows, `nvidia-smi` + DRM sysfs on Linux, and `ioreg IOAccelerator` on macOS, plus full **Multi-GPU telemetry** on Linux & macOS.
+  - Added a 1-click **Open System Monitor** button launching Task Manager (Windows), desktop system monitor (Linux), or Activity Monitor (macOS).
+- **Idle Media Quick Launcher (`src/ui.rs`)**:
+  - Clicking the Media badge while idle toggles a quick-launch strip for **YouTube, YT Music, Spotify, SoundCloud, and Zing MP3**.
+- **Cross-Platform Built-In VPN, Clipboard & Spotify OAuth on Linux & macOS (`src/vpn.rs`, `src/linux/app.rs`, `src/macos/app.rs`, `src/ui.rs`, `src/i18n.rs`)**:
+  - Implemented Unix built-in VPN support (`nmcli`/`openvpn` on Linux, `scutil`/Homebrew `openvpn` on macOS) with live VPNGate feeds, `AUTO` & manual connect, Steam Store/Workshop reachability checks, and built-in Base64 `.ovpn` decoding.
+  - Wired native clipboard copy/paste (`wl-copy`/`xclip`/`xsel` on Linux; `pbcopy`/`pbpaste` on macOS), Spotify OAuth PKCE login/disconnect on Linux & macOS, and cleanly gated Windows-only native OSD flyout toggles.
+
+---
+
 ## [v2.0.1] - 2026-12-18
 
 ### Added

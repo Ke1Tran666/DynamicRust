@@ -16,6 +16,7 @@ pub struct GpuStat {
     pub util_percent: u8,
     pub mem_used_gb: f32,
     pub mem_total_gb: f32,
+    pub temp_c: Option<u8>,
     #[allow(dead_code)]
     pub is_dedicated: bool,
 }
@@ -30,6 +31,8 @@ pub struct SystemStats {
     pub ram_used_gb: f32,
     pub ram_total_gb: f32,
     pub gpus: Vec<GpuStat>,
+    pub net_rx_bps: u64,
+    pub net_tx_bps: u64,
     pub camera_active: bool,
     pub mic_active: bool,
 }
@@ -45,6 +48,8 @@ impl Default for SystemStats {
             ram_used_gb: 0.0,
             ram_total_gb: 0.0,
             gpus: Vec::new(),
+            net_rx_bps: 0,
+            net_tx_bps: 0,
             camera_active: false,
             mic_active: false,
         }
@@ -417,6 +422,11 @@ fn parse_nvidia_smi_csv(raw: &str) -> Vec<GpuStat> {
         let util = cols[1].parse::<f32>().unwrap_or(0.0).round().clamp(0.0, 100.0) as u8;
         let used_mb = cols[2].parse::<f32>().unwrap_or(0.0).max(0.0);
         let total_mb = cols[3].parse::<f32>().unwrap_or(0.0).max(0.0);
+        let temp_c = cols
+            .get(4)
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|&t| (1.0..=130.0).contains(&t))
+            .map(|t| t.round() as u8);
         let mem_used_gb = used_mb / 1024.0;
         let mem_total_gb = total_mb / 1024.0;
         out.push(GpuStat {
@@ -424,6 +434,7 @@ fn parse_nvidia_smi_csv(raw: &str) -> Vec<GpuStat> {
             util_percent: util,
             mem_used_gb: mem_used_gb.min(mem_total_gb.max(mem_used_gb)),
             mem_total_gb,
+            temp_c,
             is_dedicated: total_mb >= 512.0,
         });
     }
@@ -442,10 +453,10 @@ fn sample_gpus() -> Vec<GpuStat> {
     let mut gpus = Vec::new();
     let mut has_nvidia = false;
 
-    // 1. NVIDIA GPUs via nvidia-smi (exact live utilization & VRAM across all NVIDIA cards)
+    // 1. NVIDIA GPUs via nvidia-smi (exact live utilization, VRAM & temperature)
     if let Ok(out) = Command::new("nvidia-smi")
         .args([
-            "--query-gpu=name,utilization.gpu,memory.used,memory.total",
+            "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
             "--format=csv,noheader,nounits",
         ])
         .output()
@@ -516,11 +527,20 @@ fn sample_gpus() -> Vec<GpuStat> {
             } else {
                 (gtt_used.max(vram_used), gtt_total)
             };
+            let temp_c = fs::read_dir(dev.join("hwmon")).ok().and_then(|rd| {
+                rd.flatten().find_map(|e| {
+                    read_u64_file(&e.path().join("temp1_input"))
+                        .map(|mc| mc / 1000)
+                        .filter(|&c| (1..=130).contains(&c))
+                        .map(|c| c as u8)
+                })
+            });
             gpus.push(GpuStat {
                 name: prod_name.unwrap_or_else(|| "AMD Radeon Graphics".to_string()),
                 util_percent: util,
                 mem_used_gb: (used_b as f64 / GB) as f32,
                 mem_total_gb: (total_b as f64 / GB) as f32,
+                temp_c,
                 is_dedicated,
             });
         } else if vendor == "0x8086" {
@@ -550,6 +570,7 @@ fn sample_gpus() -> Vec<GpuStat> {
                 util_percent: util,
                 mem_used_gb: (vram_used as f64 / GB) as f32,
                 mem_total_gb: (vram_total as f64 / GB) as f32,
+                temp_c: None,
                 is_dedicated: vram_total >= 512 * 1024 * 1024,
             });
         } else if vendor == "0x10de" {
@@ -558,12 +579,76 @@ fn sample_gpus() -> Vec<GpuStat> {
                 util_percent: 0,
                 mem_used_gb: 0.0,
                 mem_total_gb: 0.0,
+                temp_c: None,
                 is_dedicated: true,
             });
         }
     }
 
     gpus
+}
+
+fn parse_proc_net_dev_totals(raw: &str) -> (u64, u64) {
+    let mut rx_total = 0u64;
+    let mut tx_total = 0u64;
+    for line in raw.lines().skip(2) {
+        let Some((iface, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let iface = iface.trim();
+        if iface == "lo" || iface.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = rest.split_whitespace().collect();
+        if cols.len() >= 9 {
+            rx_total = rx_total.saturating_add(cols[0].parse::<u64>().unwrap_or(0));
+            tx_total = tx_total.saturating_add(cols[8].parse::<u64>().unwrap_or(0));
+        }
+    }
+    (rx_total, tx_total)
+}
+
+#[derive(Default)]
+struct NetSampler {
+    prev: Option<(u64, u64, Instant)>,
+}
+
+impl NetSampler {
+    fn sample(&mut self) -> (u64, u64) {
+        let Ok(raw) = fs::read_to_string("/proc/net/dev") else {
+            return (0, 0);
+        };
+        let (rx, tx) = parse_proc_net_dev_totals(&raw);
+        let now = Instant::now();
+        let rates = if let Some((prx, ptx, prev_at)) = self.prev {
+            let secs = now.duration_since(prev_at).as_secs_f64();
+            if secs >= 0.2 {
+                (
+                    (rx.saturating_sub(prx) as f64 / secs).round() as u64,
+                    (tx.saturating_sub(ptx) as f64 / secs).round() as u64,
+                )
+            } else {
+                (0, 0)
+            }
+        } else {
+            (0, 0)
+        };
+        self.prev = Some((rx, tx, now));
+        rates
+    }
+}
+
+pub fn open_system_monitor() {
+    for bin in [
+        "gnome-system-monitor",
+        "plasma-systemmonitor",
+        "xfce4-taskmanager",
+        "mate-system-monitor",
+    ] {
+        if Command::new(bin).spawn().is_ok() {
+            return;
+        }
+    }
 }
 
 pub fn open_file_path(path: &str) {
@@ -609,6 +694,7 @@ pub fn start_system_monitor(
         .stack_size(256 * 1024)
         .spawn(move || {
             let mut cpu = CpuSampler::default();
+            let mut net = NetSampler::default();
             let mut mic_cache = MicStatusCache::new();
             let mut last_bright = init_bright;
             let mut prev_want_sys = false;
@@ -650,6 +736,7 @@ pub fn start_system_monitor(
 
                 if !want_sys && prev_want_sys {
                     cpu = CpuSampler::default();
+                    net = NetSampler::default();
                 }
                 prev_want_sys = want_sys;
 
@@ -670,13 +757,22 @@ pub fn start_system_monitor(
                     } else {
                         (false, 100, true)
                     };
-                    let (cpu_percent, ram_percent, ram_used_gb, ram_total_gb, gpus) = if want_sys {
+                    let (
+                        cpu_percent,
+                        ram_percent,
+                        ram_used_gb,
+                        ram_total_gb,
+                        gpus,
+                        net_rx_bps,
+                        net_tx_bps,
+                    ) = if want_sys {
                         let c = cpu.sample();
                         let (rp, ru, rt) = read_memory();
                         let gpus = sample_gpus();
-                        (c, rp, ru, rt, gpus)
+                        let (rx, tx) = net.sample();
+                        (c, rp, ru, rt, gpus, rx, tx)
                     } else {
-                        (0, 0, 0.0, 0.0, Vec::new())
+                        (0, 0, 0.0, 0.0, Vec::new(), 0, 0)
                     };
                     let (camera_active, mic_active) = if want_priv {
                         (is_camera_active(), mic_cache.is_active())
@@ -693,6 +789,8 @@ pub fn start_system_monitor(
                         ram_used_gb,
                         ram_total_gb,
                         gpus,
+                        net_rx_bps,
+                        net_tx_bps,
                         camera_active,
                         mic_active,
                     };

@@ -660,9 +660,8 @@ impl MacApp {
                 }
                 AppEvent::StatsUpdated => {
                     if let Ok(st) = self.sys_ctrl.latest.lock() {
-                        self.ui.stats = st.clone();
+                        self.ui.on_stats_update(st.clone());
                         self.ui.hardware.app_ram_mb = perf::read_app_ram_mb();
-                        self.ui.dirty = true;
                     }
                 }
                 AppEvent::NotifUpdated => {
@@ -781,6 +780,16 @@ impl MacApp {
                         self.ui.dirty = true;
                     }
                 }
+                UiEffect::RefreshAppAudioSessions => {
+                    self.ui.app_audio_sessions = audio::list_app_audio_sessions();
+                    self.ui.dirty = true;
+                }
+                UiEffect::SetAppAudioVolume(id, lvl) => {
+                    let _ = audio::set_app_audio_volume(&id, lvl);
+                }
+                UiEffect::SetAppAudioMute(id, muted) => {
+                    let _ = audio::set_app_audio_mute(&id, muted);
+                }
                 UiEffect::ApplyGhostMode(ghost) => {
                     let sharing = if ghost {
                         NSWindowSharingType::None
@@ -820,6 +829,9 @@ impl MacApp {
                 UiEffect::CloseMediaTab => {}
                 UiEffect::OpenFilePath(path) => {
                     system::open_file_path(&path);
+                }
+                UiEffect::OpenSystemMonitor => {
+                    system::open_system_monitor();
                 }
                 UiEffect::StartFileDragOut(path) => {
                     let _ = system::start_file_drag_out(&path);

@@ -1,4 +1,4 @@
-use crate::audio::{self, AudioCmd, AudioCommander, AudioDevice, VolumeState};
+use crate::audio::{self, AppAudioSession, AudioCmd, AudioCommander, AudioDevice, VolumeState};
 use crate::config;
 use crate::lyrics::{self, LyricsController};
 use crate::media::{self, MediaCommand, MediaController};
@@ -24,6 +24,7 @@ enum AppEvent {
     LyricsUpdated,
     VolumeUpdated(bool),
     AudioDevicesUpdated,
+    AppAudioSessionsUpdated,
     StatsUpdated,
     BrightnessChanged(u8),
     NotifUpdated,
@@ -208,6 +209,7 @@ struct CoreRuntime {
     audio_cmd: AudioCommander,
     volume_latest: Arc<Mutex<VolumeState>>,
     audio_devices_latest: Arc<Mutex<Vec<AudioDevice>>>,
+    app_sessions_latest: Arc<Mutex<Vec<AppAudioSession>>>,
     audio_devices_seeded: bool,
     _tray: TrayIcon,
     ev_rx: Receiver<AppEvent>,
@@ -276,17 +278,21 @@ impl CoreRuntime {
         let vpn_ctrl = vpn::start_vpn_service(make_wake(ev_tx.clone(), || AppEvent::VpnUpdated));
         let volume_latest = Arc::new(Mutex::new(VolumeState::default()));
         let audio_devices_latest = Arc::new(Mutex::new(Vec::<AudioDevice>::new()));
+        let app_sessions_latest = Arc::new(Mutex::new(Vec::<AppAudioSession>::new()));
         let tx_vol = ev_tx.clone();
         let wake_vol: Arc<dyn Fn(bool) + Send + Sync> = Arc::new(move |silent| {
             let _ = tx_vol.send(AppEvent::VolumeUpdated(silent));
             signal_pipe();
         });
         let wake_devs = make_wake(ev_tx.clone(), || AppEvent::AudioDevicesUpdated);
+        let wake_apps = make_wake(ev_tx.clone(), || AppEvent::AppAudioSessionsUpdated);
         let audio_cmd = AudioCommander::start(
             wake_vol.clone(),
             wake_devs.clone(),
+            wake_apps,
             volume_latest.clone(),
             audio_devices_latest.clone(),
+            app_sessions_latest.clone(),
         );
         audio::start_volume_monitor(
             wake_vol,
@@ -316,6 +322,7 @@ impl CoreRuntime {
             audio_cmd,
             volume_latest,
             audio_devices_latest,
+            app_sessions_latest,
             audio_devices_seeded: false,
             _tray: tray,
             ev_rx,
@@ -399,11 +406,16 @@ impl CoreRuntime {
                         self.ui.dirty = true;
                     }
                 }
+                AppEvent::AppAudioSessionsUpdated => {
+                    if let Ok(apps) = self.app_sessions_latest.lock() {
+                        self.ui.app_audio_sessions = apps.clone();
+                        self.ui.dirty = true;
+                    }
+                }
                 AppEvent::StatsUpdated => {
                     if let Ok(st) = self.sys_ctrl.latest.lock() {
-                        self.ui.stats = st.clone();
+                        self.ui.on_stats_update(st.clone());
                         self.ui.hardware.app_ram_mb = perf::read_app_ram_mb();
-                        self.ui.dirty = true;
                     }
                 }
                 AppEvent::BrightnessChanged(pct) => {
@@ -548,6 +560,15 @@ impl CoreRuntime {
                 UiEffect::SetAudioOutputDevice(id) => {
                     self.audio_cmd.send(AudioCmd::SetDefaultDevice(id));
                 }
+                UiEffect::RefreshAppAudioSessions => {
+                    self.audio_cmd.send(AudioCmd::RefreshAppSessions);
+                }
+                UiEffect::SetAppAudioVolume(id, lvl) => {
+                    self.audio_cmd.send(AudioCmd::SetAppVolume(id, lvl));
+                }
+                UiEffect::SetAppAudioMute(id, muted) => {
+                    self.audio_cmd.send(AudioCmd::SetAppMute(id, muted));
+                }
                 UiEffect::ApplyGhostMode(_) => {}
                 UiEffect::ApplyStartWithWindows(enable) => {
                     self.ui.config.start_with_windows = system::set_start_with_windows(enable);
@@ -578,6 +599,9 @@ impl CoreRuntime {
                 UiEffect::CloseMediaTab => {}
                 UiEffect::OpenFilePath(path) => {
                     system::open_file_path(&path);
+                }
+                UiEffect::OpenSystemMonitor => {
+                    system::open_system_monitor();
                 }
                 UiEffect::StartFileDragOut(path) => {
                     let _ = system::start_file_drag_out(&path);

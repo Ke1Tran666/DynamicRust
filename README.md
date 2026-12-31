@@ -47,7 +47,7 @@ Most desktop widgets and floating media bars bundle Chromium or WebView2, spawni
 ## Key Features
 
 ### 1. Media Controls, Native Multi-Tab Browser Switcher & Next-Gen Synced Lyrics
-- **Universal Media Controls:** Syncs with **Spotify** (including OAuth 2.0 PKCE Like), **YouTube / YouTube Music**, **Apple Music** (Windows UIA Shuffle/Repeat), **SoundCloud**, and **VLC** — with album-art adaptive Liquid Glass tinting, interactive wavy seekbar, real-time WASAPI loopback spectrum visualizer, 1-click audio output switcher, and mouse-wheel multi-source switching (`1/N`).
+- **Universal Media Controls & Per-App Volume Mixer:** Syncs with **Spotify** (including cross-platform OAuth 2.0 PKCE Like), **YouTube / YouTube Music**, **Apple Music** (Windows UIA Shuffle/Repeat), **SoundCloud**, and **VLC** — with album-art adaptive Liquid Glass tinting, interactive wavy seekbar, real-time WASAPI loopback spectrum visualizer, tabbed **Output & Per-App Volume Mixer** (Windows Core Audio & Linux PulseAudio/PipeWire), mouse-wheel multi-source switching (`1/N`), and an **Idle Media Quick Launcher** (YouTube, YT Music, Spotify, SoundCloud, Zing MP3).
 - **Native Multi-Tab Browser Switcher (Zero Extension Required):** Scans open Windows browser windows via UI Automation to detect both audio-playing and paused media tabs (**YouTube, YouTube Music, Spotify Web, SoundCloud, Apple Music**). Click or scroll the stacked-tab **`1/N`** pill beside the artist line to switch tabs, preview cached track metadata & artwork for paused tabs, and press **Play** to jump to and resume playback (`K` on YouTube, `Space` elsewhere).
 - **Optional OrbiBar Media Bridge ([`browser-extension/`](browser-extension/)):** Pure Vanilla JS Manifest V3 extension over localhost (`127.0.0.1:27184`) for real-time **Shuffle, Repeat, and Like** sync on web players (including Spotify Web Free) and streaming YouTube caption tracks for lyric cross-alignment. *(In-app YouTube AdBlock toggle is temporarily disabled; **Web Browsing Mode** focuses on auto-ignoring short social feed clips like TikTok, Reels, and Shorts.)*
 - **YouTube Caption Cross-Aligned Lyrics & 1-Click Line Sync:** Queries **Unison**, **LRCLIB**, and **NetEase Cloud Music**, cross-aligns LRC timelines against YouTube manual/ASR captions for the exact playing `video_id` (plus **SponsorBlock** MV intro alignment & speed-edit retiming for *Slowed / Sped Up / Nightcore*), offers **1-click lyric line sync** with per-song offsets and a `~sync` confidence badge, keeps a 24-track RAM LRU + atomic disk cache, and automatically filters non-music social clips.
@@ -56,10 +56,10 @@ Most desktop widgets and floating media bars bundle Chromium or WebView2, spawni
 - **Native Windows Volume & Brightness Flyout Suppression:** Intercepts hardware volume keys via a non-blocking low-level hook (`0%` idle CPU) and selectively suppresses duplicate Windows Volume/Brightness OSD popups while **OrbiBar** displays its own Liquid Glass HUD.
 - **Customizable Focus Timer (`1s – 24h`):** Quick presets plus direct typed durations (`10`, `1.5`, `12:30`, `1:30:00`, `45s`, `1h30m`), circular `−`/`+` steppers, mouse-wheel adjustment, `H:MM:SS` readout, and persistent config storage.
 - **File Drop Shelf:** Drag files into the bar to pin temporary references and drag them back out into any app via native OLE drag-and-drop.
-- **Multi-GPU System Monitor:** Enumerates all physical GPUs (iGPU + dGPU) via DXGI + Windows PDH (`%` utilization & Dedicated/Shared VRAM GB) alongside live CPU & RAM metrics.
+- **Multi-GPU, Temperature & Network System Monitor:** Live CPU, RAM, **Network RX/TX speed (`↓ / ↑`)**, **GPU Temperature (`°C`)**, and all physical GPUs (iGPU + dGPU) across **Windows** (DXGI/PDH + `nvml.dll`), **Linux** (`nvidia-smi` + AMD/Intel DRM sysfs + `/proc/net/dev`), and **macOS** (`ioreg IOAccelerator` + `netstat`), plus 1-click System Monitor / Task Manager launch.
 - **Notifications Center & Native Toast Interception:** Keeps a 25-item history with unread indicators, click-to-open source app/tab, per-item dismiss, **Clear All** synced directly with Windows Action Center, and native Windows toast popup suppression.
-- **Standalone Built-In VPN (Windows):** Zero third-party VPN client required — uses native Windows SSTP/L2TP (`rasdial`) with live VPNGate relays, `AUTO` fastest route with **Steam Store & Workshop verification (`1.1.1.1` DNS)**, automatic failover if a relay is blocked, live Steam status pill, country/IP picker, and public IP readout.
-- **Smart Positioning, Taskbar Auto-Dock & Store-Ready Startup:** Free drag with magnetic auto-snap (hold `Shift` to bypass), top-edge auto-hide, **Keep Expanded** pin mode, **Ctrl+Hover** click-through, Windows `taskbar-left` auto-dock, and automatic **WinRT `StartupTask`** support when packaged as MSIX (with Registry `Run` fallback for portable `.exe`).
+- **Standalone Built-In VPN (Windows, Linux & macOS):** Live VPNGate relays with `AUTO` fastest route, **Steam Store & Workshop verification (`1.1.1.1` DNS)**, automatic failover, live Steam status pill, country/IP picker, and public IP readout — via native SSTP/L2TP (`rasdial`) on Windows, `nmcli`/`openvpn` on Linux, and `scutil`/Homebrew `openvpn` on macOS.
+- **Customizable Pages, Smart Positioning & Store-Ready Startup:** Reorder or hide/show any of the 6 expanded views inside **OrbiBar Studio**, plus free drag with magnetic auto-snap (hold `Shift` to bypass), top-edge auto-hide, **Keep Expanded** pin mode, **Ctrl+Hover** click-through, Windows `taskbar-left` auto-dock, and automatic **WinRT `StartupTask`** support when packaged as MSIX (with Registry `Run` fallback for portable `.exe`).
 
 | Expanded Liquid Glass HUD | Compact Idle Pill (Album Art · EQ · Clock) |
 | :---: | :---: |
@@ -162,8 +162,8 @@ cargo build --release
 ```
 
 ```text
-Windows: target/release/dynamic-rust.exe  (or ./packaging/build-msix.ps1 -Version 2.0.1.0)
-macOS:   ./packaging/build-macos-dmg.sh v2.0.1
+Windows: target/release/dynamic-rust.exe  (or ./packaging/build-msix.ps1 -Version 2.1.0.0)
+macOS:   ./packaging/build-macos-dmg.sh v2.1.0
 Linux:   target/release/dynamic-rust
 ```
 

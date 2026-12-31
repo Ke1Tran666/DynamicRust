@@ -1,5 +1,8 @@
 ﻿use crate::{audio, config, i18n, lyrics, media, notifications, perf, system, tray};
-use crate::audio::{AudioDevice, AudioSpectrum, VolumeKeyAction, VolumeState};
+use crate::audio::{
+    AppAudioSession, AppMixerCmd, AppMixerWorker, AudioDevice, AudioSpectrum, VolumeKeyAction,
+    VolumeState,
+};
 use crate::config::AppConfig;
 use crate::lyrics::LyricsController;
 use crate::media::{MediaCommand, MediaController};
@@ -87,6 +90,7 @@ const WM_APP_SPOTIFY_AUTH: u32 = WM_APP + 12;
 const WM_APP_TASKBAR_PRESENCE: u32 = WM_APP + 13;
 const WM_APP_VPN: u32 = WM_APP + 14;
 const WM_APP_HIDE_HW_OSD: u32 = WM_APP + 15;
+const WM_APP_AUDIO_SESSIONS: u32 = WM_APP + 16;
 
 /// Coalesces async `WM_APP_HIDE_HW_OSD` sweeps posted from `WM_POWERBROADCAST` so bursts of
 /// brightness/volume events never flood the UI message queue.
@@ -495,6 +499,8 @@ struct AppContext {
     vpn_ctrl: VpnController,
     volume_latest: Arc<Mutex<VolumeState>>,
     audio_devices_latest: Arc<Mutex<Vec<AudioDevice>>>,
+    app_sessions_latest: Arc<Mutex<Vec<AppAudioSession>>>,
+    app_mixer: AppMixerWorker,
     spectrum: AudioSpectrum,
     caps_lock_on: bool,
     num_lock_on: bool,
@@ -1403,6 +1409,15 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 }
                 ctx.ui.audio_devices = devs;
             }
+            UiEffect::RefreshAppAudioSessions => {
+                ctx.app_mixer.send(AppMixerCmd::Refresh);
+            }
+            UiEffect::SetAppAudioVolume(id, lvl) => {
+                ctx.app_mixer.send(AppMixerCmd::SetVolume(id, lvl));
+            }
+            UiEffect::SetAppAudioMute(id, muted) => {
+                ctx.app_mixer.send(AppMixerCmd::SetMute(id, muted));
+            }
             UiEffect::SetAudioOutputDevice(id) => {
                 let hwnd_raw = ctx.hwnd.0 as isize;
                 let devs_ref = ctx.audio_devices_latest.clone();
@@ -1476,6 +1491,9 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
             }
             UiEffect::OpenFilePath(path) => {
                 system::open_file_path(&path);
+            }
+            UiEffect::OpenSystemMonitor => {
+                system::open_system_monitor();
             }
             UiEffect::StartFileDragOut(path) => {
                 ctx.pending_drag_out_path = Some(path);
@@ -1980,6 +1998,15 @@ unsafe extern "system" fn wnd_proc(
             });
             LRESULT(0)
         }
+        WM_APP_AUDIO_SESSIONS => {
+            with_ctx(|ctx| {
+                if let Ok(list) = ctx.app_sessions_latest.lock() {
+                    ctx.ui.app_audio_sessions = list.clone();
+                    ctx.ui.dirty = true;
+                }
+            });
+            LRESULT(0)
+        }
         WM_APP_NOTIFICATION => {
             with_ctx(|ctx| {
                 let banners = ctx.notif_ctrl.drain_pending();
@@ -1996,9 +2023,8 @@ unsafe extern "system" fn wnd_proc(
                     let prev_cam = ctx.ui.stats.camera_active;
                     let prev_mic = ctx.ui.stats.mic_active;
                     let prev_bat = ctx.ui.stats.has_battery;
-                    ctx.ui.stats = s;
+                    ctx.ui.on_stats_update(s);
                     ctx.ui.hardware.app_ram_mb = perf::read_app_ram_mb();
-                    ctx.ui.dirty = true;
                     if ctx.ui.taskbar_dedup_active()
                         && (prev_cam != ctx.ui.stats.camera_active
                             || prev_mic != ctx.ui.stats.mic_active
@@ -2649,6 +2675,9 @@ pub fn run() {
     let vpn_ctrl = vpn::start_vpn_service(hwnd_raw, WM_APP_VPN);
     let volume_latest = Arc::new(Mutex::new(VolumeState::default()));
     let audio_devices_latest = Arc::new(Mutex::new(Vec::<AudioDevice>::new()));
+    let app_sessions_latest = Arc::new(Mutex::new(Vec::<AppAudioSession>::new()));
+    let app_mixer =
+        AppMixerWorker::start(hwnd_raw, WM_APP_AUDIO_SESSIONS, app_sessions_latest.clone());
     audio::start_volume_monitor(
         hwnd_raw,
         WM_APP_VOLUME,
@@ -2696,6 +2725,8 @@ pub fn run() {
             vpn_ctrl,
             volume_latest,
             audio_devices_latest,
+            app_sessions_latest,
+            app_mixer,
             spectrum,
             caps_lock_on: init_caps,
             num_lock_on: init_num,

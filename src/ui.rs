@@ -1,4 +1,4 @@
-use crate::audio::{AudioDevice, VolumeState};
+use crate::audio::{AppAudioSession, AudioDevice, VolumeState, SUPPORTS_APP_VOLUME};
 use crate::config::AppConfig;
 use crate::i18n::{self, Lang};
 use crate::lyrics::{LyricStatus, SyncConfidence, TrackLyrics};
@@ -73,6 +73,51 @@ pub enum ExpandedPanel {
     Vpn,
 }
 
+impl ExpandedPanel {
+    pub const ALL: [ExpandedPanel; 6] = [
+        ExpandedPanel::Media,
+        ExpandedPanel::Focus,
+        ExpandedPanel::Shelf,
+        ExpandedPanel::Perf,
+        ExpandedPanel::Notifications,
+        ExpandedPanel::Vpn,
+    ];
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Media => "media",
+            Self::Focus => "focus",
+            Self::Shelf => "shelf",
+            Self::Perf => "perf",
+            Self::Notifications => "notifications",
+            Self::Vpn => "vpn",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "media" => Some(Self::Media),
+            "focus" => Some(Self::Focus),
+            "shelf" => Some(Self::Shelf),
+            "perf" => Some(Self::Perf),
+            "notifications" | "notif" => Some(Self::Notifications),
+            "vpn" => Some(Self::Vpn),
+            _ => None,
+        }
+    }
+
+    pub fn label(self, tr: &i18n::Strings) -> &'static str {
+        match self {
+            Self::Media => tr.page_name_media,
+            Self::Focus => tr.page_name_focus,
+            Self::Shelf => tr.page_name_shelf,
+            Self::Perf => tr.page_name_perf,
+            Self::Notifications => tr.page_name_notifications,
+            Self::Vpn => tr.page_name_vpn,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct NotifHistoryItem {
     pub banner: NotifBanner,
@@ -118,9 +163,16 @@ pub enum FieldId {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AudioDrawerTab {
+    Output,
+    Mixer,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SliderId {
     Seek,
     Volume,
+    AppVolume(usize),
     AnimSpeed,
     LyricsTransSpeed,
     LyricsOffset,
@@ -152,7 +204,11 @@ pub enum WidgetAction {
     CloseMediaTab,
     ToggleMute,
     ToggleAudioPicker,
+    SelectAudioDrawerTab(AudioDrawerTab),
     SelectAudioDevice(String),
+    ToggleAppAudioMute(usize),
+    RefreshAppAudioSessions,
+    OpenSystemMonitor,
     OpenStudio,
     CloseStudio,
     CollapseAll,
@@ -192,6 +248,10 @@ pub enum WidgetAction {
     ToggleSystemHuds,
     ToggleLockPosition,
     SelectExpandedPanel(ExpandedPanel),
+    ToggleExpandedPanel(ExpandedPanel),
+    MoveExpandedPanelUp(ExpandedPanel),
+    MoveExpandedPanelDown(ExpandedPanel),
+    ResetExpandedPanels,
     FocusToggleRun,
     FocusReset,
     FocusSetMinutes(u32),
@@ -257,6 +317,9 @@ pub enum UiEffect {
     ToggleMute,
     RefreshAudioDevices,
     SetAudioOutputDevice(String),
+    RefreshAppAudioSessions,
+    SetAppAudioVolume(String, u32),
+    SetAppAudioMute(String, bool),
     #[allow(dead_code)]
     ApplyGhostMode(bool),
     ApplyStartWithWindows(bool),
@@ -270,6 +333,7 @@ pub enum UiEffect {
     ActivateMediaSource,
     CloseMediaTab,
     OpenFilePath(String),
+    OpenSystemMonitor,
     StartFileDragOut(String),
     TrimRam,
     ResetConfig,
@@ -317,11 +381,15 @@ pub struct UiState {
     pub lyrics: TrackLyrics,
     pub volume: VolumeState,
     pub audio_devices: Vec<AudioDevice>,
+    pub app_audio_sessions: Vec<AppAudioSession>,
     pub stats: SystemStats,
+    pub cpu_history: Vec<u8>,
+    pub ram_history: Vec<u8>,
 
     pub expanded: bool,
     pub settings_open: bool,
     pub audio_picker_open: bool,
+    pub audio_drawer_tab: AudioDrawerTab,
     pub media_launcher_open: bool,
     pub picker_scroll_y: f32,
     pub picker_max_scroll: f32,
@@ -457,6 +525,7 @@ impl UiState {
     pub fn new(config: AppConfig, hardware: HardwareProfile) -> Self {
         let init_expanded = config.keep_expanded;
         let init_focus_secs = config.focus_duration_secs.clamp(1, 86_400);
+        let init_panel = Self::first_enabled_panel_for(&config);
         let mut s = Self {
             config,
             hardware,
@@ -464,10 +533,14 @@ impl UiState {
             lyrics: TrackLyrics::default(),
             volume: VolumeState::default(),
             audio_devices: Vec::new(),
+            app_audio_sessions: Vec::new(),
             stats: SystemStats::default(),
+            cpu_history: Vec::with_capacity(24),
+            ram_history: Vec::with_capacity(24),
             expanded: init_expanded,
             settings_open: false,
             audio_picker_open: false,
+            audio_drawer_tab: AudioDrawerTab::Output,
             media_launcher_open: false,
             picker_scroll_y: 0.0,
             picker_max_scroll: 0.0,
@@ -508,7 +581,7 @@ impl UiState {
             viz_live_seen: 0.0,
             ctrl_passthrough: false,
             system_hud: None,
-            expanded_panel: ExpandedPanel::Media,
+            expanded_panel: init_panel,
             focus_total_secs: init_focus_secs,
             focus_rem_secs: init_focus_secs,
             focus_running: false,
@@ -825,6 +898,69 @@ impl UiState {
             Instant::now() + std::time::Duration::from_millis(dur_ms),
         ));
         self.dirty = true;
+    }
+
+    fn ordered_panels_for(config: &AppConfig) -> Vec<ExpandedPanel> {
+        let mut out = Vec::with_capacity(ExpandedPanel::ALL.len());
+        for raw in &config.expanded_panels_order {
+            if let Some(p) = ExpandedPanel::from_key(raw) {
+                if !out.contains(&p) {
+                    out.push(p);
+                }
+            }
+        }
+        for p in ExpandedPanel::ALL {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+        out
+    }
+
+    fn is_panel_disabled_for(config: &AppConfig, panel: ExpandedPanel) -> bool {
+        config
+            .disabled_expanded_panels
+            .iter()
+            .any(|k| ExpandedPanel::from_key(k) == Some(panel))
+    }
+
+    fn first_enabled_panel_for(config: &AppConfig) -> ExpandedPanel {
+        Self::ordered_panels_for(config)
+            .into_iter()
+            .find(|&p| !Self::is_panel_disabled_for(config, p))
+            .unwrap_or(ExpandedPanel::Media)
+    }
+
+    pub fn ordered_expanded_panels(&self) -> Vec<ExpandedPanel> {
+        Self::ordered_panels_for(&self.config)
+    }
+
+    pub fn is_expanded_panel_enabled(&self, panel: ExpandedPanel) -> bool {
+        !Self::is_panel_disabled_for(&self.config, panel)
+    }
+
+    pub fn enabled_expanded_panels(&self) -> Vec<ExpandedPanel> {
+        let enabled: Vec<ExpandedPanel> = self
+            .ordered_expanded_panels()
+            .into_iter()
+            .filter(|&p| self.is_expanded_panel_enabled(p))
+            .collect();
+        if enabled.is_empty() {
+            vec![ExpandedPanel::Media]
+        } else {
+            enabled
+        }
+    }
+
+    fn ensure_valid_expanded_panel(&mut self) {
+        if !self.is_expanded_panel_enabled(self.expanded_panel) {
+            self.expanded_panel = self.enabled_expanded_panels()[0];
+        }
+    }
+
+    fn is_default_expanded_panels(&self) -> bool {
+        self.config.disabled_expanded_panels.is_empty()
+            && self.ordered_expanded_panels() == ExpandedPanel::ALL
     }
 
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -1280,7 +1416,9 @@ impl UiState {
             let h = match self.expanded_panel {
                 ExpandedPanel::Focus => 186.0 * scale,
                 ExpandedPanel::Perf => {
-                    (152.0 + self.stats.gpus.len().min(4) as f32 * 37.5) * scale
+                    let gpu_rows = self.stats.gpus.len().min(4) as f32;
+                    let total_rows = 3.0 + gpu_rows;
+                    (86.0 + total_rows * 34.5) * scale
                 }
                 ExpandedPanel::Vpn => 214.0 * scale,
                 ExpandedPanel::Notifications => {
@@ -1307,8 +1445,16 @@ impl UiState {
                     };
                     let base_h = 164.0 * scale + lyrics_extra;
                     let picker_extra = if self.audio_picker_open {
-                        let count = self.audio_devices.len().clamp(1, 5) as f32;
-                        34.0 + count * 34.0 + 10.0
+                        match self.audio_drawer_tab {
+                            AudioDrawerTab::Output => {
+                                let count = self.audio_devices.len().clamp(1, 5) as f32;
+                                38.0 + count * 34.0 + 10.0
+                            }
+                            AudioDrawerTab::Mixer => {
+                                let count = self.app_audio_sessions.len().clamp(1, 5) as f32;
+                                38.0 + count * 38.0 + 10.0
+                            }
+                        }
                     } else if self.media_launcher_open && !self.media.has_session {
                         46.0
                     } else {
@@ -1936,6 +2082,21 @@ impl UiState {
         }
     }
 
+    pub fn on_stats_update(&mut self, stats: SystemStats) {
+        if stats.ram_total_gb > 0.1 || stats.cpu_percent > 0 || !self.cpu_history.is_empty() {
+            if self.cpu_history.len() >= 24 {
+                self.cpu_history.remove(0);
+            }
+            self.cpu_history.push(stats.cpu_percent.min(100));
+            if self.ram_history.len() >= 24 {
+                self.ram_history.remove(0);
+            }
+            self.ram_history.push(stats.ram_percent.min(100));
+        }
+        self.stats = stats;
+        self.dirty = true;
+    }
+
     pub fn on_volume_external(&mut self, vol: VolumeState) {
         self.volume = vol;
         if self.config.show_volume_hud && !self.expanded {
@@ -2180,6 +2341,15 @@ impl UiState {
                     self.picker_scroll_y = 0.0;
                     if self.audio_picker_open {
                         effects.push(UiEffect::RefreshAudioDevices);
+                        effects.push(UiEffect::RefreshAppAudioSessions);
+                    }
+                }
+                WidgetAction::SelectAudioDrawerTab(tab) => {
+                    self.audio_drawer_tab = tab;
+                    self.picker_scroll_y = 0.0;
+                    match tab {
+                        AudioDrawerTab::Output => effects.push(UiEffect::RefreshAudioDevices),
+                        AudioDrawerTab::Mixer => effects.push(UiEffect::RefreshAppAudioSessions),
                     }
                 }
                 WidgetAction::SelectAudioDevice(id) => {
@@ -2187,6 +2357,18 @@ impl UiState {
                         d.is_default = d.id == id;
                     }
                     effects.push(UiEffect::SetAudioOutputDevice(id));
+                }
+                WidgetAction::ToggleAppAudioMute(idx) => {
+                    if let Some(sess) = self.app_audio_sessions.get_mut(idx) {
+                        sess.muted = !sess.muted;
+                        effects.push(UiEffect::SetAppAudioMute(sess.id.clone(), sess.muted));
+                    }
+                }
+                WidgetAction::RefreshAppAudioSessions => {
+                    effects.push(UiEffect::RefreshAppAudioSessions);
+                }
+                WidgetAction::OpenSystemMonitor => {
+                    effects.push(UiEffect::OpenSystemMonitor);
                 }
                 WidgetAction::OpenStudio => {
                     self.expanded = true;
@@ -2404,6 +2586,58 @@ impl UiState {
                         self.vpn_initialized = true;
                         effects.push(UiEffect::VpnRefresh);
                     }
+                }
+                WidgetAction::ToggleExpandedPanel(panel) => {
+                    let is_enabled = self.is_expanded_panel_enabled(panel);
+                    if is_enabled {
+                        // Never allow disabling the last remaining expanded page
+                        if self.enabled_expanded_panels().len() > 1 {
+                            self.config
+                                .disabled_expanded_panels
+                                .retain(|k| ExpandedPanel::from_key(k) != Some(panel));
+                            self.config
+                                .disabled_expanded_panels
+                                .push(panel.key().to_string());
+                            self.ensure_valid_expanded_panel();
+                            effects.push(UiEffect::SaveConfig);
+                        }
+                    } else {
+                        self.config
+                            .disabled_expanded_panels
+                            .retain(|k| ExpandedPanel::from_key(k) != Some(panel));
+                        effects.push(UiEffect::SaveConfig);
+                    }
+                }
+                WidgetAction::MoveExpandedPanelUp(panel) => {
+                    let mut order = self.ordered_expanded_panels();
+                    if let Some(pos) = order.iter().position(|&p| p == panel) {
+                        if pos > 0 {
+                            order.swap(pos - 1, pos);
+                            self.config.expanded_panels_order =
+                                order.into_iter().map(|p| p.key().to_string()).collect();
+                            effects.push(UiEffect::SaveConfig);
+                        }
+                    }
+                }
+                WidgetAction::MoveExpandedPanelDown(panel) => {
+                    let mut order = self.ordered_expanded_panels();
+                    if let Some(pos) = order.iter().position(|&p| p == panel) {
+                        if pos + 1 < order.len() {
+                            order.swap(pos, pos + 1);
+                            self.config.expanded_panels_order =
+                                order.into_iter().map(|p| p.key().to_string()).collect();
+                            effects.push(UiEffect::SaveConfig);
+                        }
+                    }
+                }
+                WidgetAction::ResetExpandedPanels => {
+                    self.config.expanded_panels_order = ExpandedPanel::ALL
+                        .iter()
+                        .map(|p| p.key().to_string())
+                        .collect();
+                    self.config.disabled_expanded_panels.clear();
+                    self.ensure_valid_expanded_panel();
+                    effects.push(UiEffect::SaveConfig);
                 }
                 WidgetAction::FocusToggleRun => {
                     self.focus_running = !self.focus_running;
@@ -2687,11 +2921,41 @@ impl UiState {
         if self.show_studio() {
             self.scroll_y = (self.scroll_y - (delta as f32) * 0.35).clamp(0.0, self.max_scroll);
             self.dirty = true;
-        } else if self.show_now_playing() && self.audio_picker_open && self.picker_max_scroll > 0.0
-        {
-            self.picker_scroll_y =
-                (self.picker_scroll_y - (delta as f32) * 0.35).clamp(0.0, self.picker_max_scroll);
-            self.dirty = true;
+        } else if self.show_now_playing() && self.audio_picker_open {
+            let hovered_app_idx = if self.audio_drawer_tab == AudioDrawerTab::Mixer {
+                self.widgets.iter().rev().find_map(|w| {
+                    if !w.rect.contains(self.mouse_x, self.mouse_y) {
+                        return None;
+                    }
+                    match w.action {
+                        WidgetAction::ToggleAppAudioMute(i)
+                        | WidgetAction::DragSlider {
+                            id: SliderId::AppVolume(i),
+                            ..
+                        } => Some(i),
+                        _ => None,
+                    }
+                })
+            } else {
+                None
+            };
+            if let Some(idx) = hovered_app_idx {
+                if let Some(sess) = self.app_audio_sessions.get_mut(idx) {
+                    let step = if delta > 0 { 5 } else { -5 };
+                    let next = (sess.volume as i32 + step).clamp(0, 100) as u32;
+                    let next_muted = next == 0;
+                    if sess.volume != next || sess.muted != next_muted {
+                        sess.volume = next;
+                        sess.muted = next_muted;
+                        effects.push(UiEffect::SetAppAudioVolume(sess.id.clone(), next));
+                        self.dirty = true;
+                    }
+                }
+            } else if self.picker_max_scroll > 0.0 {
+                self.picker_scroll_y = (self.picker_scroll_y - (delta as f32) * 0.35)
+                    .clamp(0.0, self.picker_max_scroll);
+                self.dirty = true;
+            }
         } else if self.show_now_playing() && !self.audio_picker_open {
             let over_volume = self.expanded_panel == ExpandedPanel::Media
                 && self.widgets.iter().any(|w| {
@@ -2767,21 +3031,22 @@ impl UiState {
                         self.commit_focused_field(&mut effects);
                         effects.push(UiEffect::SetFocusable(false));
                     }
-                    // Scroll wheel cycles expanded Island pages cleanly: Media <-> Focus <-> Shelf <-> Perf <-> Notifications <-> VPN!
-                    self.expanded_panel = match (self.expanded_panel, delta < 0) {
-                        (ExpandedPanel::Media, true) => ExpandedPanel::Focus,
-                        (ExpandedPanel::Focus, true) => ExpandedPanel::Shelf,
-                        (ExpandedPanel::Shelf, true) => ExpandedPanel::Perf,
-                        (ExpandedPanel::Perf, true) => ExpandedPanel::Notifications,
-                        (ExpandedPanel::Notifications, true) => ExpandedPanel::Vpn,
-                        (ExpandedPanel::Vpn, true) => ExpandedPanel::Media,
-                        (ExpandedPanel::Media, false) => ExpandedPanel::Vpn,
-                        (ExpandedPanel::Vpn, false) => ExpandedPanel::Notifications,
-                        (ExpandedPanel::Notifications, false) => ExpandedPanel::Perf,
-                        (ExpandedPanel::Perf, false) => ExpandedPanel::Shelf,
-                        (ExpandedPanel::Shelf, false) => ExpandedPanel::Focus,
-                        (ExpandedPanel::Focus, false) => ExpandedPanel::Media,
-                    };
+                    // Scroll wheel cycles enabled expanded Island pages in user-configured order!
+                    let enabled = self.enabled_expanded_panels();
+                    if enabled.len() > 1 {
+                        let cur_idx = enabled
+                            .iter()
+                            .position(|&p| p == self.expanded_panel)
+                            .unwrap_or(0);
+                        let next_idx = if delta < 0 {
+                            (cur_idx + 1) % enabled.len()
+                        } else {
+                            (cur_idx + enabled.len() - 1) % enabled.len()
+                        };
+                        self.expanded_panel = enabled[next_idx];
+                    } else if let Some(&only) = enabled.first() {
+                        self.expanded_panel = only;
+                    }
                     if self.expanded_panel == ExpandedPanel::Notifications {
                         self.mark_notifications_read();
                         self.notif_scroll_y = 0.0;
@@ -2943,6 +3208,17 @@ impl UiState {
                 if !self.expanded {
                     self.volume_hud_until =
                         Some(Instant::now() + std::time::Duration::from_millis(1600));
+                }
+            }
+            SliderId::AppVolume(idx) => {
+                let lvl = val.round().clamp(0.0, 100.0) as u32;
+                let next_muted = lvl == 0;
+                if let Some(sess) = self.app_audio_sessions.get_mut(idx) {
+                    if sess.volume != lvl || sess.muted != next_muted {
+                        sess.volume = lvl;
+                        sess.muted = next_muted;
+                        effects.push(UiEffect::SetAppAudioVolume(sess.id.clone(), lvl));
+                    }
                 }
             }
             SliderId::AnimSpeed => {
@@ -5297,25 +5573,21 @@ impl UiState {
             action: WidgetAction::OpenStudio,
         });
 
-        // Vertical 6-dot page rail on the right edge (matches vertical scroll wheel direction!)
+        // Vertical dot page rail on the right edge (reflects enabled pages & custom order!)
         let has_unread_notifs = self.notif_history.iter().any(|n| n.unread);
         let vpn_connected_dot = self.vpn.status == VpnStatus::Connected;
+        let enabled_panels = self.enabled_expanded_panels();
         let draw_page_dots = |r: &mut NativeRenderer,
                               widgets: &mut Vec<HitItem>,
                               active_panel: ExpandedPanel| {
+            if enabled_panels.len() <= 1 {
+                return;
+            }
             let dot_x = cx + cw - 9.5 * s;
-            let panels = [
-                ExpandedPanel::Media,
-                ExpandedPanel::Focus,
-                ExpandedPanel::Shelf,
-                ExpandedPanel::Perf,
-                ExpandedPanel::Notifications,
-                ExpandedPanel::Vpn,
-            ];
             let spacing = 10.5;
-            let total_h = (panels.len() as f32 - 1.0) * spacing;
+            let total_h = (enabled_panels.len() as f32 - 1.0) * spacing;
             let start_y = cy + (ch - total_h) * 0.5;
-            for (i, panel) in panels.iter().enumerate() {
+            for (i, panel) in enabled_panels.iter().enumerate() {
                 let dy = start_y + i as f32 * spacing;
                 let is_cur = *panel == active_panel;
                 if is_cur {
@@ -5905,7 +6177,7 @@ impl UiState {
         if self.expanded_panel == ExpandedPanel::Perf {
             let hdr_txt = tr.perf_title.to_uppercase();
             let hdr_w = (r.measure_text_width(&hdr_txt, family, 10.0 * fscale, 700).ceil() + 20.0)
-                .clamp(80.0, 200.0);
+                .clamp(80.0, 176.0);
             r.draw_glass_pill_btn(art_x, art_y + 2.0, hdr_w, 20.0, 10.0, false, false, accent);
             r.draw_text(
                 &hdr_txt,
@@ -5920,6 +6192,48 @@ impl UiState {
                 TextAlign::Center,
                 crisp,
             );
+
+            // 1-click System Monitor / Task Manager launcher pill beside the header
+            let mon_lbl = format!("{} \u{2197}", tr.perf_open_monitor);
+            let mon_w = (r.measure_text_width(&mon_lbl, family, 10.0 * fscale, 600).ceil() + 16.0)
+                .clamp(68.0, (pin_rect.x - (art_x + hdr_w + 14.0)).max(68.0));
+            let mon_x = art_x + hdr_w + 6.0;
+            if mon_x + mon_w <= pin_rect.x - 4.0 {
+                let mon_rect = RectF {
+                    x: mon_x,
+                    y: art_y + 2.0,
+                    w: mon_w,
+                    h: 20.0,
+                };
+                let mon_hov = mon_rect.contains(self.mouse_x, self.mouse_y);
+                r.draw_glass_pill_btn(
+                    mon_rect.x,
+                    mon_rect.y,
+                    mon_rect.w,
+                    mon_rect.h,
+                    10.0,
+                    mon_hov,
+                    false,
+                    accent,
+                );
+                r.draw_text(
+                    &mon_lbl,
+                    mon_rect.x,
+                    mon_rect.y,
+                    mon_rect.w,
+                    mon_rect.h,
+                    family,
+                    10.0 * fscale,
+                    600,
+                    Rgba::new(1.0, 1.0, 1.0, if mon_hov { 0.98 } else { 0.80 }),
+                    TextAlign::Center,
+                    crisp,
+                );
+                self.widgets.push(HitItem {
+                    rect: mon_rect,
+                    action: WidgetAction::OpenSystemMonitor,
+                });
+            }
 
             let panel_x = cx + pad_x;
             let panel_y = cy + 48.0 * s;
@@ -5938,21 +6252,24 @@ impl UiState {
             let inner_pad = 14.0 * s;
             let bar_x = panel_x + inner_pad;
             let bar_w = (panel_w - inner_pad * 2.0).max(80.0);
-            let lbl_w = 48.0 * s;
-            let detail_off = 52.0 * s;
-            let row_text_h = 16.0 * s;
-            let bar_off = 19.0 * s;
-            let bar_h = 5.5 * s;
+            let lbl_w = 40.0 * s;
+            let row_text_h = 15.0 * s;
+            let bar_off = 17.5 * s;
+            let bar_h = 5.0 * s;
             let bar_r = bar_h * 0.5;
-            let row_gap = 13.0 * s;
+            let row_gap = 12.0 * s;
             let row_stride = bar_off + bar_h + row_gap;
             let gpu_count = self.stats.gpus.len().min(4);
-            let total_rows = 2 + gpu_count;
+            let total_rows = 3 + gpu_count;
             let content_h = (total_rows.saturating_sub(1) as f32) * row_stride + bar_off + bar_h;
+            let coral = Rgba::u8(248, 113, 113, 0.96);
+            let emerald = Rgba::u8(52, 211, 153, 0.95);
+            let violet = Rgba::u8(167, 139, 250, 0.95);
 
-            // Row 1: CPU Load
+            // Row 1: CPU Load + live 24-sample sparkline
             let cpu = self.stats.cpu_percent.min(100);
             let cpu_y = panel_y + ((panel_h - content_h) * 0.5).max(8.0 * s);
+            let cpu_col = if cpu >= 85 { coral } else { accent };
             r.draw_text(
                 "CPU",
                 bar_x,
@@ -5960,24 +6277,42 @@ impl UiState {
                 lbl_w,
                 row_text_h,
                 family,
-                11.0 * fscale,
+                10.8 * fscale,
                 700,
                 Rgba::new(1.0, 1.0, 1.0, 0.72),
                 TextAlign::Left,
                 crisp,
             );
             let cpu_detail = format!("{cpu}%  \u{00B7}  {} {}", self.hardware.cpu_cores, tr.perf_cores);
+            let cpu_dw = (r
+                .measure_text_width(&cpu_detail, family, 11.2 * fscale, 700)
+                .ceil()
+                + 8.0 * s)
+                .min(bar_w * 0.56);
+            let spark_x = bar_x + lbl_w + 2.0 * s;
+            let spark_w = (bar_w - lbl_w - cpu_dw - 10.0 * s).clamp(0.0, 76.0 * s);
+            if spark_w >= 28.0 * s {
+                draw_mini_sparkline(
+                    r,
+                    spark_x,
+                    cpu_y + 2.0 * s,
+                    spark_w,
+                    row_text_h - 4.0 * s,
+                    &self.cpu_history,
+                    cpu_col,
+                );
+            }
             r.draw_text(
                 &cpu_detail,
-                bar_x + detail_off,
+                bar_x + bar_w - cpu_dw,
                 cpu_y,
-                bar_w - detail_off,
+                cpu_dw,
                 row_text_h,
                 family,
-                11.5 * fscale,
+                11.2 * fscale,
                 700,
                 if cpu >= 85 {
-                    Rgba::u8(248, 113, 113, 0.98)
+                    coral
                 } else {
                     Rgba::new(1.0, 1.0, 1.0, 0.96)
                 },
@@ -5987,23 +6322,13 @@ impl UiState {
             r.fill_rounded_rect(bar_x, cpu_y + bar_off, bar_w, bar_h, bar_r, Rgba::new(1.0, 1.0, 1.0, 0.16));
             let cpu_fill = (bar_w * (cpu as f32 / 100.0)).max(if cpu > 0 { 4.0 * s } else { 0.0 });
             if cpu_fill > 0.5 {
-                r.fill_rounded_rect(
-                    bar_x,
-                    cpu_y + bar_off,
-                    cpu_fill,
-                    bar_h,
-                    bar_r,
-                    if cpu >= 85 {
-                        Rgba::u8(248, 113, 113, 0.95)
-                    } else {
-                        accent
-                    },
-                );
+                r.fill_rounded_rect(bar_x, cpu_y + bar_off, cpu_fill, bar_h, bar_r, cpu_col);
             }
 
-            // Row 2: System RAM
+            // Row 2: System RAM + live 24-sample sparkline
             let ram = self.stats.ram_percent.min(100);
             let ram_y = cpu_y + row_stride;
+            let ram_col = if ram >= 88 { coral } else { accent };
             r.draw_text(
                 "RAM",
                 bar_x,
@@ -6011,7 +6336,7 @@ impl UiState {
                 lbl_w,
                 row_text_h,
                 family,
-                11.0 * fscale,
+                10.8 * fscale,
                 700,
                 Rgba::new(1.0, 1.0, 1.0, 0.72),
                 TextAlign::Left,
@@ -6023,17 +6348,34 @@ impl UiState {
                 self.hardware.total_ram_gb
             };
             let ram_detail = format!("{ram}%  \u{00B7}  {:.1} / {:.1} GB", self.stats.ram_used_gb, total_gb);
+            let ram_dw = (r
+                .measure_text_width(&ram_detail, family, 11.2 * fscale, 700)
+                .ceil()
+                + 8.0 * s)
+                .min(bar_w * 0.62);
+            let ram_spark_w = (bar_w - lbl_w - ram_dw - 10.0 * s).clamp(0.0, 76.0 * s);
+            if ram_spark_w >= 28.0 * s {
+                draw_mini_sparkline(
+                    r,
+                    spark_x,
+                    ram_y + 2.0 * s,
+                    ram_spark_w,
+                    row_text_h - 4.0 * s,
+                    &self.ram_history,
+                    ram_col,
+                );
+            }
             r.draw_text(
                 &ram_detail,
-                bar_x + detail_off,
+                bar_x + bar_w - ram_dw,
                 ram_y,
-                bar_w - detail_off,
+                ram_dw,
                 row_text_h,
                 family,
-                11.5 * fscale,
+                11.2 * fscale,
                 700,
                 if ram >= 88 {
-                    Rgba::u8(248, 113, 113, 0.98)
+                    coral
                 } else {
                     Rgba::new(1.0, 1.0, 1.0, 0.96)
                 },
@@ -6043,42 +6385,37 @@ impl UiState {
             r.fill_rounded_rect(bar_x, ram_y + bar_off, bar_w, bar_h, bar_r, Rgba::new(1.0, 1.0, 1.0, 0.16));
             let ram_fill = (bar_w * (ram as f32 / 100.0)).max(if ram > 0 { 4.0 * s } else { 0.0 });
             if ram_fill > 0.5 {
-                r.fill_rounded_rect(
-                    bar_x,
-                    ram_y + bar_off,
-                    ram_fill,
-                    bar_h,
-                    bar_r,
-                    if ram >= 88 {
-                        Rgba::u8(248, 113, 113, 0.95)
-                    } else {
-                        accent
-                    },
-                );
+                r.fill_rounded_rect(bar_x, ram_y + bar_off, ram_fill, bar_h, bar_r, ram_col);
             }
 
-            // Rows 3+: All detected hardware GPUs (iGPU + dGPU)
+            // Rows 3+: All detected hardware GPUs (iGPU + dGPU) with optional live °C temp
+            let mut cur_y = ram_y + row_stride;
             for (g_idx, gpu) in self.stats.gpus.iter().take(4).enumerate() {
                 let util = gpu.util_percent.min(100);
-                let gy = ram_y + (g_idx as f32 + 1.0) * row_stride;
+                let gy = cur_y;
+                cur_y += row_stride;
+                let temp_part = gpu
+                    .temp_c
+                    .map(|t| format!("  \u{00B7}  {t}\u{00B0}C"))
+                    .unwrap_or_default();
                 let gpu_detail = if gpu.mem_total_gb > 0.05 {
                     format!(
-                        "{util}%  \u{00B7}  {:.1} / {:.1} GB",
+                        "{util}%{temp_part}  \u{00B7}  {:.1}/{:.1} GB",
                         gpu.mem_used_gb, gpu.mem_total_gb
                     )
                 } else {
-                    format!("{util}%")
+                    format!("{util}%{temp_part}")
                 };
                 let detail_w = (r
-                    .measure_text_width(&gpu_detail, family, 11.5 * fscale, 700)
+                    .measure_text_width(&gpu_detail, family, 11.0 * fscale, 700)
                     .ceil()
                     + 10.0 * s)
-                    .min(bar_w * 0.52);
+                    .min(bar_w * 0.58);
                 let name_w = (bar_w - detail_w - 6.0 * s).max(60.0);
                 let gpu_lbl = if gpu_count > 1 {
-                    format!("GPU {g_idx}  \u{00B7}  {}", gpu.name)
+                    format!("GPU {g_idx} \u{00B7} {}", gpu.name)
                 } else {
-                    format!("GPU  \u{00B7}  {}", gpu.name)
+                    format!("GPU \u{00B7} {}", gpu.name)
                 };
 
                 r.push_rect_clip(bar_x, gy, name_w, row_text_h + 2.0);
@@ -6089,7 +6426,7 @@ impl UiState {
                     name_w + 80.0,
                     row_text_h,
                     family,
-                    11.0 * fscale,
+                    10.8 * fscale,
                     700,
                     Rgba::new(1.0, 1.0, 1.0, 0.72),
                     TextAlign::Left,
@@ -6097,6 +6434,7 @@ impl UiState {
                 );
                 r.pop_rect_clip();
 
+                let hot = util >= 85 || gpu.temp_c.is_some_and(|t| t >= 82);
                 r.draw_text(
                     &gpu_detail,
                     bar_x + bar_w - detail_w,
@@ -6104,10 +6442,10 @@ impl UiState {
                     detail_w,
                     row_text_h,
                     family,
-                    11.5 * fscale,
+                    11.0 * fscale,
                     700,
-                    if util >= 85 {
-                        Rgba::u8(248, 113, 113, 0.98)
+                    if hot {
+                        coral
                     } else {
                         Rgba::new(1.0, 1.0, 1.0, 0.96)
                     },
@@ -6131,13 +6469,101 @@ impl UiState {
                         gpu_fill,
                         bar_h,
                         bar_r,
-                        if util >= 85 {
-                            Rgba::u8(248, 113, 113, 0.95)
-                        } else {
-                            accent
-                        },
+                        if hot { coral } else { accent },
                     );
                 }
+            }
+
+            // Network Live Throughput row (Download ↓ & Upload ↑)
+            let net_y = cur_y;
+            r.draw_text(
+                "NET",
+                bar_x,
+                net_y,
+                lbl_w,
+                row_text_h,
+                family,
+                10.8 * fscale,
+                700,
+                Rgba::new(1.0, 1.0, 1.0, 0.72),
+                TextAlign::Left,
+                crisp,
+            );
+            let up_txt = format!("\u{2191} {}", format_net_speed(self.stats.net_tx_bps));
+            let dn_txt = format!("\u{2193} {}", format_net_speed(self.stats.net_rx_bps));
+            let up_w = (r.measure_text_width(&up_txt, family, 11.0 * fscale, 700).ceil() + 6.0 * s)
+                .min(bar_w * 0.42);
+            let dn_w = (r.measure_text_width(&dn_txt, family, 11.0 * fscale, 700).ceil() + 6.0 * s)
+                .min(bar_w * 0.42);
+            r.draw_text(
+                &up_txt,
+                bar_x + bar_w - up_w,
+                net_y,
+                up_w,
+                row_text_h,
+                family,
+                11.0 * fscale,
+                700,
+                if self.stats.net_tx_bps > 0 {
+                    violet
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.62)
+                },
+                TextAlign::Right,
+                crisp,
+            );
+            r.draw_text(
+                &dn_txt,
+                bar_x + bar_w - up_w - dn_w - 8.0 * s,
+                net_y,
+                dn_w,
+                row_text_h,
+                family,
+                11.0 * fscale,
+                700,
+                if self.stats.net_rx_bps > 0 {
+                    emerald
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.78)
+                },
+                TextAlign::Right,
+                crisp,
+            );
+            // Dual-direction log-scaled network bar (left half = Download ↓, right half = Upload ↑)
+            let half_gap = 6.0 * s;
+            let half_w = ((bar_w - half_gap) * 0.5).max(20.0);
+            r.fill_rounded_rect(
+                bar_x,
+                net_y + bar_off,
+                half_w,
+                bar_h,
+                bar_r,
+                Rgba::new(1.0, 1.0, 1.0, 0.16),
+            );
+            r.fill_rounded_rect(
+                bar_x + half_w + half_gap,
+                net_y + bar_off,
+                half_w,
+                bar_h,
+                bar_r,
+                Rgba::new(1.0, 1.0, 1.0, 0.16),
+            );
+            let rx_ratio = (((self.stats.net_rx_bps as f64) / 1024.0).ln_1p() / 11.5).clamp(0.0, 1.0) as f32;
+            let tx_ratio = (((self.stats.net_tx_bps as f64) / 1024.0).ln_1p() / 11.5).clamp(0.0, 1.0) as f32;
+            let rx_fill = (half_w * rx_ratio).max(if self.stats.net_rx_bps > 0 { 4.0 * s } else { 0.0 });
+            let tx_fill = (half_w * tx_ratio).max(if self.stats.net_tx_bps > 0 { 4.0 * s } else { 0.0 });
+            if rx_fill > 0.5 {
+                r.fill_rounded_rect(bar_x, net_y + bar_off, rx_fill, bar_h, bar_r, emerald);
+            }
+            if tx_fill > 0.5 {
+                r.fill_rounded_rect(
+                    bar_x + half_w + half_gap,
+                    net_y + bar_off,
+                    tx_fill,
+                    bar_h,
+                    bar_r,
+                    violet,
+                );
             }
 
             draw_page_dots(r, &mut self.widgets, ExpandedPanel::Perf);
@@ -8449,7 +8875,7 @@ impl UiState {
             },
         });
 
-        // Inline expandable Audio Output Device Switcher (Speakers / Headphones / Bluetooth)
+        // Inline expandable Audio Drawer: Output Device Switcher + Per-App Volume Mixer
         let picker_top = cy + media_base_h + 2.0;
         let picker_avail = (cy + ch - 10.0) - picker_top;
         if self.audio_picker_open && picker_avail > 28.0 {
@@ -8462,120 +8888,403 @@ impl UiState {
                 0.5,
                 Rgba::new(1.0, 1.0, 1.0, 0.16),
             );
+
+            // Segmented header tabs: [ Output ] [ App Mixer ] + compact refresh button
+            let tab_y = picker_top + 5.0;
+            let tab_h = 22.0;
+            let out_tab_w = (r.measure_text_width(tr.audio_tab_output, family, 10.5 * fscale, 600)
+                + 18.0)
+                .clamp(68.0, 130.0);
+            let out_tab_rect = RectF {
+                x: cx + pad_x,
+                y: tab_y,
+                w: out_tab_w,
+                h: tab_h,
+            };
+            let is_out_tab = self.audio_drawer_tab == AudioDrawerTab::Output;
+            let out_hov = out_tab_rect.contains(self.mouse_x, self.mouse_y);
+            r.draw_glass_pill_btn(
+                out_tab_rect.x,
+                out_tab_rect.y,
+                out_tab_rect.w,
+                out_tab_rect.h,
+                11.0,
+                out_hov,
+                is_out_tab,
+                accent,
+            );
             r.draw_text(
-                &tr.audio_output_title.to_uppercase(),
-                cx + pad_x,
-                picker_top + 6.0,
-                picker_w,
-                16.0,
+                tr.audio_tab_output,
+                out_tab_rect.x,
+                out_tab_rect.y,
+                out_tab_rect.w,
+                out_tab_rect.h,
                 family,
-                10.0 * fscale,
-                700,
-                Rgba::new(1.0, 1.0, 1.0, 0.56),
-                TextAlign::Left,
+                10.5 * fscale,
+                if is_out_tab { 700 } else { 600 },
+                Rgba::new(1.0, 1.0, 1.0, if is_out_tab { 0.98 } else { 0.72 }),
+                TextAlign::Center,
                 crisp,
             );
+            self.widgets.push(HitItem {
+                rect: out_tab_rect,
+                action: WidgetAction::SelectAudioDrawerTab(AudioDrawerTab::Output),
+            });
 
-            let list_y = picker_top + 26.0;
-            let list_h = (cy + ch - 10.0 - list_y).max(1.0);
-            let row_w = picker_w;
-            let row_h = 30.0;
-            let row_gap = 4.0;
+            let mixer_label = if !self.app_audio_sessions.is_empty() {
+                format!("{} ({})", tr.audio_tab_mixer, self.app_audio_sessions.len())
+            } else {
+                tr.audio_tab_mixer.to_string()
+            };
+            let mix_tab_w = (r.measure_text_width(&mixer_label, family, 10.5 * fscale, 600) + 18.0)
+                .clamp(78.0, 164.0);
+            let mix_tab_rect = RectF {
+                x: out_tab_rect.x + out_tab_rect.w + 6.0,
+                y: tab_y,
+                w: mix_tab_w,
+                h: tab_h,
+            };
+            let is_mix_tab = self.audio_drawer_tab == AudioDrawerTab::Mixer;
+            let mix_hov = mix_tab_rect.contains(self.mouse_x, self.mouse_y);
+            r.draw_glass_pill_btn(
+                mix_tab_rect.x,
+                mix_tab_rect.y,
+                mix_tab_rect.w,
+                mix_tab_rect.h,
+                11.0,
+                mix_hov,
+                is_mix_tab,
+                accent,
+            );
+            r.draw_text(
+                &mixer_label,
+                mix_tab_rect.x,
+                mix_tab_rect.y,
+                mix_tab_rect.w,
+                mix_tab_rect.h,
+                family,
+                10.5 * fscale,
+                if is_mix_tab { 700 } else { 600 },
+                Rgba::new(1.0, 1.0, 1.0, if is_mix_tab { 0.98 } else { 0.72 }),
+                TextAlign::Center,
+                crisp,
+            );
+            self.widgets.push(HitItem {
+                rect: mix_tab_rect,
+                action: WidgetAction::SelectAudioDrawerTab(AudioDrawerTab::Mixer),
+            });
 
-            let total_h = (self.audio_devices.len().max(1) as f32) * (row_h + row_gap) - row_gap;
-            self.picker_max_scroll = (total_h - list_h).max(0.0);
-            self.picker_scroll_y = self.picker_scroll_y.clamp(0.0, self.picker_max_scroll);
-
-            r.push_rect_clip(cx + pad_x - 2.0, list_y, row_w + 4.0, list_h);
-            if self.audio_devices.is_empty() {
+            if is_mix_tab && SUPPORTS_APP_VOLUME {
+                let ref_rect = RectF {
+                    x: cx + pad_x + picker_w - 24.0,
+                    y: tab_y + 1.0,
+                    w: 24.0,
+                    h: 20.0,
+                };
+                let ref_hov = ref_rect.contains(self.mouse_x, self.mouse_y);
+                r.draw_glass_pill_btn(
+                    ref_rect.x,
+                    ref_rect.y,
+                    ref_rect.w,
+                    ref_rect.h,
+                    10.0,
+                    ref_hov,
+                    false,
+                    accent,
+                );
                 r.draw_text(
-                    tr.audio_no_devices,
-                    cx + pad_x,
-                    list_y,
-                    row_w,
-                    row_h,
+                    "\u{21BB}",
+                    ref_rect.x,
+                    ref_rect.y - 0.5,
+                    ref_rect.w,
+                    ref_rect.h,
                     family,
                     11.5 * fscale,
-                    base_w,
-                    Rgba::new(1.0, 1.0, 1.0, 0.62),
+                    600,
+                    Rgba::new(1.0, 1.0, 1.0, if ref_hov { 0.98 } else { 0.76 }),
                     TextAlign::Center,
                     crisp,
                 );
-            } else {
-                let mut ry = list_y - self.picker_scroll_y;
-                for i in 0..self.audio_devices.len() {
-                    let row_rect = RectF {
-                        x: cx + pad_x,
-                        y: ry,
-                        w: row_w,
-                        h: row_h,
-                    };
-                    if row_rect.y + row_rect.h > list_y && row_rect.y < list_y + list_h {
-                        let hov = row_rect.contains(self.mouse_x, self.mouse_y);
-                        let is_def = self.audio_devices[i].is_default;
-                        let is_hp = self.audio_devices[i].is_headphone;
-                        r.draw_glass_pill_btn(
-                            row_rect.x,
-                            row_rect.y,
-                            row_rect.w,
-                            row_rect.h,
-                            10.0,
-                            hov,
-                            is_def,
-                            accent,
-                        );
-                        let icon_col = if is_def {
-                            accent
-                        } else {
-                            Rgba::new(1.0, 1.0, 1.0, 0.80)
+                self.widgets.push(HitItem {
+                    rect: ref_rect,
+                    action: WidgetAction::RefreshAppAudioSessions,
+                });
+            }
+
+            let list_y = picker_top + 32.0;
+            let list_h = (cy + ch - 10.0 - list_y).max(1.0);
+            let row_w = picker_w;
+
+            if is_out_tab {
+                let row_h = 30.0;
+                let row_gap = 4.0;
+                let total_h =
+                    (self.audio_devices.len().max(1) as f32) * (row_h + row_gap) - row_gap;
+                self.picker_max_scroll = (total_h - list_h).max(0.0);
+                self.picker_scroll_y = self.picker_scroll_y.clamp(0.0, self.picker_max_scroll);
+
+                r.push_rect_clip(cx + pad_x - 2.0, list_y, row_w + 4.0, list_h);
+                if self.audio_devices.is_empty() {
+                    r.draw_text(
+                        tr.audio_no_devices,
+                        cx + pad_x,
+                        list_y,
+                        row_w,
+                        row_h,
+                        family,
+                        11.5 * fscale,
+                        base_w,
+                        Rgba::new(1.0, 1.0, 1.0, 0.62),
+                        TextAlign::Center,
+                        crisp,
+                    );
+                } else {
+                    let mut ry = list_y - self.picker_scroll_y;
+                    for i in 0..self.audio_devices.len() {
+                        let row_rect = RectF {
+                            x: cx + pad_x,
+                            y: ry,
+                            w: row_w,
+                            h: row_h,
                         };
-                        if is_hp {
-                            draw_headphone_icon(
-                                r,
-                                row_rect.x + 15.0,
-                                row_rect.y + row_rect.h * 0.5,
-                                icon_col,
-                            );
-                        } else {
-                            draw_speaker_output_icon(
-                                r,
-                                row_rect.x + 15.0,
-                                row_rect.y + row_rect.h * 0.5,
-                                icon_col,
-                            );
-                        }
-                        r.draw_text(
-                            &self.audio_devices[i].name,
-                            row_rect.x + 30.0,
-                            row_rect.y,
-                            (row_rect.w - 56.0).max(40.0),
-                            row_rect.h,
-                            family,
-                            11.5 * fscale,
-                            if is_def { 600 } else { base_w },
-                            Rgba::new(1.0, 1.0, 1.0, if is_def { 0.98 } else { 0.86 }),
-                            TextAlign::Left,
-                            crisp,
-                        );
-                        if is_def {
-                            draw_check_icon(
-                                r,
-                                row_rect.x + row_rect.w - 15.0,
-                                row_rect.y + row_rect.h * 0.5,
+                        if row_rect.y + row_rect.h > list_y && row_rect.y < list_y + list_h {
+                            let hov = row_rect.contains(self.mouse_x, self.mouse_y);
+                            let is_def = self.audio_devices[i].is_default;
+                            let is_hp = self.audio_devices[i].is_headphone;
+                            r.draw_glass_pill_btn(
+                                row_rect.x,
+                                row_rect.y,
+                                row_rect.w,
+                                row_rect.h,
+                                10.0,
+                                hov,
+                                is_def,
                                 accent,
                             );
+                            let icon_col = if is_def {
+                                accent
+                            } else {
+                                Rgba::new(1.0, 1.0, 1.0, 0.80)
+                            };
+                            if is_hp {
+                                draw_headphone_icon(
+                                    r,
+                                    row_rect.x + 15.0,
+                                    row_rect.y + row_rect.h * 0.5,
+                                    icon_col,
+                                );
+                            } else {
+                                draw_speaker_output_icon(
+                                    r,
+                                    row_rect.x + 15.0,
+                                    row_rect.y + row_rect.h * 0.5,
+                                    icon_col,
+                                );
+                            }
+                            r.draw_text(
+                                &self.audio_devices[i].name,
+                                row_rect.x + 30.0,
+                                row_rect.y,
+                                (row_rect.w - 56.0).max(40.0),
+                                row_rect.h,
+                                family,
+                                11.5 * fscale,
+                                if is_def { 600 } else { base_w },
+                                Rgba::new(1.0, 1.0, 1.0, if is_def { 0.98 } else { 0.86 }),
+                                TextAlign::Left,
+                                crisp,
+                            );
+                            if is_def {
+                                draw_check_icon(
+                                    r,
+                                    row_rect.x + row_rect.w - 15.0,
+                                    row_rect.y + row_rect.h * 0.5,
+                                    accent,
+                                );
+                            }
+                            self.widgets.push(HitItem {
+                                rect: row_rect,
+                                action: WidgetAction::SelectAudioDevice(
+                                    self.audio_devices[i].id.clone(),
+                                ),
+                            });
                         }
-                        self.widgets.push(HitItem {
-                            rect: row_rect,
-                            action: WidgetAction::SelectAudioDevice(
-                                self.audio_devices[i].id.clone(),
-                            ),
-                        });
+                        ry += row_h + row_gap;
                     }
-                    ry += row_h + row_gap;
                 }
+                r.pop_rect_clip();
+            } else {
+                // Per-App Volume Mixer tab
+                let row_h = 34.0;
+                let row_gap = 4.0;
+                let total_h =
+                    (self.app_audio_sessions.len().max(1) as f32) * (row_h + row_gap) - row_gap;
+                self.picker_max_scroll = (total_h - list_h).max(0.0);
+                self.picker_scroll_y = self.picker_scroll_y.clamp(0.0, self.picker_max_scroll);
+
+                r.push_rect_clip(cx + pad_x - 2.0, list_y, row_w + 4.0, list_h);
+                if !SUPPORTS_APP_VOLUME {
+                    r.draw_text(
+                        tr.audio_mixer_unsupported,
+                        cx + pad_x,
+                        list_y,
+                        row_w,
+                        row_h,
+                        family,
+                        11.0 * fscale,
+                        base_w,
+                        Rgba::new(1.0, 1.0, 1.0, 0.62),
+                        TextAlign::Center,
+                        crisp,
+                    );
+                } else if self.app_audio_sessions.is_empty() {
+                    r.draw_text(
+                        tr.audio_no_apps,
+                        cx + pad_x,
+                        list_y,
+                        row_w,
+                        row_h,
+                        family,
+                        11.5 * fscale,
+                        base_w,
+                        Rgba::new(1.0, 1.0, 1.0, 0.62),
+                        TextAlign::Center,
+                        crisp,
+                    );
+                } else {
+                    let mut ry = list_y - self.picker_scroll_y;
+                    let pct_w = 34.0;
+                    let slider_w = (row_w * 0.30).clamp(84.0, 118.0);
+                    let mute_d = 24.0;
+                    for i in 0..self.app_audio_sessions.len() {
+                        let row_rect = RectF {
+                            x: cx + pad_x,
+                            y: ry,
+                            w: row_w,
+                            h: row_h,
+                        };
+                        if row_rect.y + row_rect.h > list_y && row_rect.y < list_y + list_h {
+                            let sess = &self.app_audio_sessions[i];
+                            let row_cy = row_rect.y + row_rect.h * 0.5;
+                            let row_hov = row_rect.contains(self.mouse_x, self.mouse_y);
+                            r.draw_glass_pill_btn(
+                                row_rect.x,
+                                row_rect.y,
+                                row_rect.w,
+                                row_rect.h,
+                                10.0,
+                                row_hov,
+                                false,
+                                accent,
+                            );
+
+                            let mute_rect = RectF {
+                                x: row_rect.x + 5.0,
+                                y: row_cy - mute_d * 0.5,
+                                w: mute_d,
+                                h: mute_d,
+                            };
+                            let mute_hov = mute_rect.contains(self.mouse_x, self.mouse_y);
+                            let is_muted = sess.muted || sess.volume == 0;
+                            r.draw_glass_circle_btn(
+                                mute_rect.x + mute_d * 0.5,
+                                row_cy,
+                                mute_d * 0.5,
+                                mute_hov,
+                                sess.muted,
+                                false,
+                                Rgba::u8(248, 113, 113, 1.0),
+                            );
+                            draw_volume_icon(
+                                r,
+                                mute_rect.x + mute_d * 0.5,
+                                row_cy,
+                                is_muted,
+                                Rgba::new(1.0, 1.0, 1.0, if is_muted { 0.65 } else { 0.94 }),
+                            );
+                            self.widgets.push(HitItem {
+                                rect: mute_rect,
+                                action: WidgetAction::ToggleAppAudioMute(i),
+                            });
+
+                            let pct_x = row_rect.x + row_rect.w - pct_w - 6.0;
+                            let slider_x = pct_x - slider_w - 6.0;
+                            let name_x = if sess.is_active && !is_muted {
+                                r.fill_circle(
+                                    mute_rect.x + mute_d + 8.0,
+                                    row_cy,
+                                    2.6,
+                                    Rgba::u8(52, 211, 153, 0.95),
+                                );
+                                mute_rect.x + mute_d + 15.0
+                            } else {
+                                mute_rect.x + mute_d + 8.0
+                            };
+                            let name_w = (slider_x - name_x - 8.0).max(40.0);
+                            r.draw_text(
+                                &sess.name,
+                                name_x,
+                                row_rect.y,
+                                name_w,
+                                row_rect.h,
+                                family,
+                                11.2 * fscale,
+                                if sess.is_active { 600 } else { base_w },
+                                Rgba::new(1.0, 1.0, 1.0, if is_muted { 0.55 } else { 0.94 }),
+                                TextAlign::Left,
+                                crisp,
+                            );
+
+                            let slider_rect = RectF {
+                                x: slider_x,
+                                y: row_cy - 10.0,
+                                w: slider_w,
+                                h: 20.0,
+                            };
+                            let eff_pct = if sess.muted {
+                                0.0
+                            } else {
+                                (sess.volume as f32 / 100.0).clamp(0.0, 1.0)
+                            };
+                            let slider_col = if is_muted {
+                                Rgba::new(1.0, 1.0, 1.0, 0.35)
+                            } else {
+                                accent
+                            };
+                            draw_slider(r, slider_rect, eff_pct, slider_col);
+                            self.widgets.push(HitItem {
+                                rect: slider_rect,
+                                action: WidgetAction::DragSlider {
+                                    id: SliderId::AppVolume(i),
+                                    min: 0.0,
+                                    max: 100.0,
+                                },
+                            });
+
+                            let pct_txt = if sess.muted {
+                                "0%".to_string()
+                            } else {
+                                format!("{}%", sess.volume)
+                            };
+                            r.draw_text(
+                                &pct_txt,
+                                pct_x,
+                                row_rect.y,
+                                pct_w,
+                                row_rect.h,
+                                family,
+                                10.2 * fscale,
+                                600,
+                                Rgba::new(1.0, 1.0, 1.0, if is_muted { 0.45 } else { 0.78 }),
+                                TextAlign::Right,
+                                crisp,
+                            );
+                        }
+                        ry += row_h + row_gap;
+                    }
+                }
+                r.pop_rect_clip();
             }
-            r.pop_rect_clip();
         } else if self.media_launcher_open && !self.media.has_session && picker_avail > 24.0 {
             let bar_w = (cw - pad_x - pad_r).max(80.0);
             r.fill_rounded_rect(
@@ -9583,6 +10292,295 @@ impl UiState {
                                 WidgetAction::SpotifyConnect
                             },
                         });
+                    }
+                    y += card_h + 8.0;
+                }
+
+                // Expanded Pages Manager (enable/disable & reorder expanded Island panels)
+                {
+                    let ordered = self.ordered_expanded_panels();
+                    let enabled_count = self.enabled_expanded_panels().len();
+                    let is_default = self.is_default_expanded_panels();
+                    let item_h = 30.0;
+                    let item_gap = 5.0;
+                    let list_h = ordered.len() as f32 * item_h
+                        + (ordered.len().saturating_sub(1) as f32) * item_gap;
+                    let card_h = 46.0 + list_h + 10.0;
+
+                    if y + card_h > view_y && y < view_y + view_h {
+                        r.fill_rounded_rect(
+                            inner_x,
+                            y,
+                            row_w,
+                            card_h,
+                            14.0,
+                            Rgba::new(1.0, 1.0, 1.0, 0.08),
+                        );
+                        r.draw_rounded_rect(
+                            inner_x,
+                            y,
+                            row_w,
+                            card_h,
+                            14.0,
+                            1.0,
+                            Rgba::new(1.0, 1.0, 1.0, 0.14),
+                        );
+                        r.draw_text(
+                            tr.expanded_pages_title,
+                            inner_x + 12.0,
+                            y + 7.0,
+                            row_w - 86.0,
+                            17.0,
+                            family,
+                            12.0 * fscale,
+                            700,
+                            Rgba::new(1.0, 1.0, 1.0, 0.96),
+                            TextAlign::Left,
+                            crisp,
+                        );
+                        r.draw_text(
+                            tr.expanded_pages_sub,
+                            inner_x + 12.0,
+                            y + 24.0,
+                            row_w - 86.0,
+                            15.0,
+                            family,
+                            10.6 * fscale,
+                            base_w,
+                            Rgba::new(1.0, 1.0, 1.0, 0.65),
+                            TextAlign::Left,
+                            crisp,
+                        );
+
+                        if !is_default {
+                            let rst_w = (r.measure_text_width(
+                                tr.reset_btn,
+                                family,
+                                10.2 * fscale,
+                                600,
+                            ) + 16.0)
+                                .clamp(52.0, 78.0);
+                            let rst_rect = RectF {
+                                x: inner_x + row_w - rst_w - 10.0,
+                                y: y + 10.0,
+                                w: rst_w,
+                                h: 22.0,
+                            };
+                            if rst_rect.y + rst_rect.h > view_y && rst_rect.y < view_y + view_h {
+                                let rst_hov = rst_rect.contains(self.mouse_x, self.mouse_y);
+                                r.draw_glass_pill_btn(
+                                    rst_rect.x,
+                                    rst_rect.y,
+                                    rst_rect.w,
+                                    rst_rect.h,
+                                    11.0,
+                                    rst_hov,
+                                    false,
+                                    accent,
+                                );
+                                r.draw_text(
+                                    tr.reset_btn,
+                                    rst_rect.x,
+                                    rst_rect.y,
+                                    rst_rect.w,
+                                    rst_rect.h,
+                                    family,
+                                    10.2 * fscale,
+                                    600,
+                                    Rgba::new(1.0, 1.0, 1.0, 0.90),
+                                    TextAlign::Center,
+                                    crisp,
+                                );
+                                self.widgets.push(HitItem {
+                                    rect: rst_rect,
+                                    action: WidgetAction::ResetExpandedPanels,
+                                });
+                            }
+                        }
+
+                        let mut py = y + 46.0;
+                        let mut active_rank = 0usize;
+                        for (idx, panel) in ordered.iter().copied().enumerate() {
+                            let enabled = self.is_expanded_panel_enabled(panel);
+                            if enabled {
+                                active_rank += 1;
+                            }
+                            let pr = RectF {
+                                x: inner_x + 10.0,
+                                y: py,
+                                w: row_w - 20.0,
+                                h: item_h,
+                            };
+                            if pr.y + pr.h > view_y && pr.y < view_y + view_h {
+                                r.fill_rounded_rect(
+                                    pr.x,
+                                    pr.y,
+                                    pr.w,
+                                    pr.h,
+                                    9.5,
+                                    Rgba::new(1.0, 1.0, 1.0, if enabled { 0.08 } else { 0.035 }),
+                                );
+
+                                let badge_txt = if enabled {
+                                    active_rank.to_string()
+                                } else {
+                                    "\u{2022}".to_string()
+                                };
+                                r.draw_text(
+                                    &badge_txt,
+                                    pr.x + 6.0,
+                                    pr.y,
+                                    18.0,
+                                    pr.h,
+                                    family,
+                                    10.5 * fscale,
+                                    700,
+                                    if enabled {
+                                        accent
+                                    } else {
+                                        Rgba::new(1.0, 1.0, 1.0, 0.32)
+                                    },
+                                    TextAlign::Center,
+                                    crisp,
+                                );
+
+                                r.draw_text(
+                                    panel.label(tr),
+                                    pr.x + 26.0,
+                                    pr.y,
+                                    (pr.w - 134.0).max(60.0),
+                                    pr.h,
+                                    family,
+                                    11.4 * fscale,
+                                    if enabled { 600 } else { base_w },
+                                    Rgba::new(1.0, 1.0, 1.0, if enabled { 0.94 } else { 0.46 }),
+                                    TextAlign::Left,
+                                    crisp,
+                                );
+
+                                // Move Up & Move Down buttons
+                                let btn_w = 24.0;
+                                let btn_h = 22.0;
+                                let btn_y = pr.y + (pr.h - btn_h) * 0.5;
+                                let sw_x = pr.x + pr.w - 44.0;
+                                let down_rect = RectF {
+                                    x: sw_x - btn_w - 6.0,
+                                    y: btn_y,
+                                    w: btn_w,
+                                    h: btn_h,
+                                };
+                                let up_rect = RectF {
+                                    x: down_rect.x - btn_w - 4.0,
+                                    y: btn_y,
+                                    w: btn_w,
+                                    h: btn_h,
+                                };
+
+                                let can_up = idx > 0;
+                                let up_hov = can_up && up_rect.contains(self.mouse_x, self.mouse_y);
+                                r.draw_glass_pill_btn(
+                                    up_rect.x,
+                                    up_rect.y,
+                                    up_rect.w,
+                                    up_rect.h,
+                                    7.0,
+                                    up_hov,
+                                    false,
+                                    accent,
+                                );
+                                r.draw_text(
+                                    "\u{25B2}",
+                                    up_rect.x,
+                                    up_rect.y - 0.5,
+                                    up_rect.w,
+                                    up_rect.h,
+                                    family,
+                                    8.5 * fscale,
+                                    700,
+                                    Rgba::new(1.0, 1.0, 1.0, if can_up { 0.88 } else { 0.22 }),
+                                    TextAlign::Center,
+                                    crisp,
+                                );
+                                if can_up {
+                                    self.widgets.push(HitItem {
+                                        rect: up_rect,
+                                        action: WidgetAction::MoveExpandedPanelUp(panel),
+                                    });
+                                }
+
+                                let can_down = idx + 1 < ordered.len();
+                                let dn_hov =
+                                    can_down && down_rect.contains(self.mouse_x, self.mouse_y);
+                                r.draw_glass_pill_btn(
+                                    down_rect.x,
+                                    down_rect.y,
+                                    down_rect.w,
+                                    down_rect.h,
+                                    7.0,
+                                    dn_hov,
+                                    false,
+                                    accent,
+                                );
+                                r.draw_text(
+                                    "\u{25BC}",
+                                    down_rect.x,
+                                    down_rect.y + 0.5,
+                                    down_rect.w,
+                                    down_rect.h,
+                                    family,
+                                    8.5 * fscale,
+                                    700,
+                                    Rgba::new(1.0, 1.0, 1.0, if can_down { 0.88 } else { 0.22 }),
+                                    TextAlign::Center,
+                                    crisp,
+                                );
+                                if can_down {
+                                    self.widgets.push(HitItem {
+                                        rect: down_rect,
+                                        action: WidgetAction::MoveExpandedPanelDown(panel),
+                                    });
+                                }
+
+                                // Enable / Disable toggle switch
+                                let sw = RectF {
+                                    x: sw_x,
+                                    y: pr.y + (pr.h - 22.0) * 0.5,
+                                    w: 38.0,
+                                    h: 22.0,
+                                };
+                                let locked_last = enabled && enabled_count <= 1;
+                                r.fill_rounded_rect(
+                                    sw.x,
+                                    sw.y,
+                                    sw.w,
+                                    sw.h,
+                                    11.0,
+                                    if enabled {
+                                        if locked_last {
+                                            accent.with_alpha(0.52)
+                                        } else {
+                                            accent
+                                        }
+                                    } else {
+                                        Rgba::new(1.0, 1.0, 1.0, 0.22)
+                                    },
+                                );
+                                let knob_x = if enabled { sw.x + 27.0 } else { sw.x + 11.0 };
+                                r.fill_circle(
+                                    knob_x,
+                                    sw.y + 11.0,
+                                    8.5,
+                                    Rgba::new(1.0, 1.0, 1.0, if locked_last { 0.72 } else { 0.98 }),
+                                );
+                                if !locked_last {
+                                    self.widgets.push(HitItem {
+                                        rect: sw,
+                                        action: WidgetAction::ToggleExpandedPanel(panel),
+                                    });
+                                }
+                            }
+                            py += item_h + item_gap;
+                        }
                     }
                     y += card_h + 8.0;
                 }
@@ -11345,6 +12343,72 @@ fn draw_skip_icon(r: &NativeRenderer, cx: f32, cy: f32, forward: bool, color: Rg
     } else {
         r.fill_rounded_rect(cx - 5.4, cy - 5.0, 2.2, 10.0, 1.0, color);
         r.fill_triangle((cx + 5.5, cy - 5.0), (cx + 5.5, cy + 5.0), (cx - 2.5, cy), color);
+    }
+}
+
+fn format_net_speed(bps: u64) -> String {
+    if bps < 1024 {
+        format!("{bps} B/s")
+    } else if bps < 1024 * 1024 {
+        let kb = bps as f64 / 1024.0;
+        if kb >= 100.0 {
+            format!("{kb:.0} KB/s")
+        } else {
+            format!("{kb:.1} KB/s")
+        }
+    } else if bps < 1024 * 1024 * 1024 {
+        let mb = bps as f64 / (1024.0 * 1024.0);
+        if mb >= 100.0 {
+            format!("{mb:.0} MB/s")
+        } else {
+            format!("{mb:.1} MB/s")
+        }
+    } else {
+        let gb = bps as f64 / (1024.0 * 1024.0 * 1024.0);
+        format!("{gb:.2} GB/s")
+    }
+}
+
+fn draw_mini_sparkline(
+    r: &mut NativeRenderer,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    samples: &[u8],
+    color: Rgba,
+) {
+    const SLOTS: usize = 24;
+    if w < 12.0 || h < 4.0 {
+        return;
+    }
+    let gap = 1.1;
+    let bar_w = ((w - gap * (SLOTS as f32 - 1.0)) / SLOTS as f32).max(1.2);
+    let offset = SLOTS.saturating_sub(samples.len());
+    for i in 0..SLOTS {
+        let bx = x + i as f32 * (bar_w + gap);
+        if i < offset {
+            r.fill_rounded_rect(
+                bx,
+                y + h - 1.8,
+                bar_w,
+                1.8,
+                0.7,
+                Rgba::new(1.0, 1.0, 1.0, 0.14),
+            );
+        } else {
+            let v = samples[i - offset].min(100) as f32 / 100.0;
+            let bh = (h * v).max(2.0).min(h);
+            let age_alpha = 0.42 + 0.56 * ((i - offset + 1) as f32 / samples.len().max(1) as f32);
+            r.fill_rounded_rect(
+                bx,
+                y + h - bh,
+                bar_w,
+                bh,
+                bar_w * 0.45,
+                color.with_alpha(age_alpha),
+            );
+        }
     }
 }
 
@@ -13210,5 +14274,196 @@ mod tests {
         ui.on_media_update(m2);
         assert!(!ui.has_expanded_lyrics(), "Video B must not show Video A's lyrics");
         assert_eq!(ui.current_song_offset(), 0.0, "Video B must have independent per-video offset");
+    }
+
+    #[test]
+    fn per_app_volume_mixer_tab_slider_mute_and_wheel_emit_effects() {
+        let hw = HardwareProfile {
+            detected_refresh_hz: 144,
+            effective_fps_target: 144,
+            effective_hit_test_hz: 60,
+            cpu_cores: 8,
+            total_ram_gb: 16.0,
+            app_ram_mb: 12.0,
+        };
+        let mut ui = UiState::new(AppConfig::default(), hw);
+        ui.expanded = true;
+        ui.expanded_panel = ExpandedPanel::Media;
+        ui.audio_picker_open = true;
+        ui.audio_drawer_tab = AudioDrawerTab::Mixer;
+        ui.app_audio_sessions = vec![AppAudioSession {
+            id: "proc:chrome".to_string(),
+            name: "Chrome".to_string(),
+            volume: 60,
+            muted: false,
+            is_active: true,
+        }];
+
+        let mute_rect = RectF { x: 20.0, y: 200.0, w: 24.0, h: 24.0 };
+        let slider_rect = RectF { x: 200.0, y: 202.0, w: 100.0, h: 20.0 };
+        ui.widgets.push(HitItem {
+            rect: mute_rect,
+            action: WidgetAction::ToggleAppAudioMute(0),
+        });
+        ui.widgets.push(HitItem {
+            rect: slider_rect,
+            action: WidgetAction::DragSlider {
+                id: SliderId::AppVolume(0),
+                min: 0.0,
+                max: 100.0,
+            },
+        });
+
+        // Clicking mute toggles muted and emits SetAppAudioMute
+        let (eff_mute, _) = ui.on_mouse_down(30.0, 210.0);
+        assert!(ui.app_audio_sessions[0].muted);
+        assert!(eff_mute
+            .iter()
+            .any(|e| matches!(e, UiEffect::SetAppAudioMute(id, true) if id == "proc:chrome")));
+
+        // Dragging slider to 80% unmutes and emits SetAppAudioVolume(80)
+        let (eff_drag, _) = ui.on_mouse_down(280.0, 212.0);
+        assert_eq!(ui.app_audio_sessions[0].volume, 80);
+        assert!(!ui.app_audio_sessions[0].muted);
+        assert!(eff_drag
+            .iter()
+            .any(|e| matches!(e, UiEffect::SetAppAudioVolume(id, 80) if id == "proc:chrome")));
+        ui.active_slider = None;
+
+        // Scrolling wheel over app slider nudges volume +5% -> 85%
+        ui.mouse_x = 250.0;
+        ui.mouse_y = 212.0;
+        let eff_wheel = ui.on_wheel(120);
+        assert_eq!(ui.app_audio_sessions[0].volume, 85);
+        assert!(eff_wheel
+            .iter()
+            .any(|e| matches!(e, UiEffect::SetAppAudioVolume(id, 85) if id == "proc:chrome")));
+    }
+
+    #[test]
+    fn studio_expanded_pages_toggle_reorder_and_wheel_cycle() {
+        let hw = HardwareProfile {
+            detected_refresh_hz: 144,
+            effective_fps_target: 144,
+            effective_hit_test_hz: 60,
+            cpu_cores: 8,
+            total_ram_gb: 16.0,
+            app_ram_mb: 12.0,
+        };
+        let mut ui = UiState::new(AppConfig::default(), hw);
+        ui.expanded = true;
+        ui.expanded_panel = ExpandedPanel::Media;
+
+        // Move Vpn up once (before Notifications)
+        ui.widgets.push(HitItem {
+            rect: RectF { x: 10.0, y: 10.0, w: 24.0, h: 22.0 },
+            action: WidgetAction::MoveExpandedPanelUp(ExpandedPanel::Vpn),
+        });
+        let (eff_up, _) = ui.on_mouse_down(15.0, 15.0);
+        assert!(eff_up.iter().any(|e| matches!(e, UiEffect::SaveConfig)));
+        assert_eq!(
+            ui.ordered_expanded_panels(),
+            vec![
+                ExpandedPanel::Media,
+                ExpandedPanel::Focus,
+                ExpandedPanel::Shelf,
+                ExpandedPanel::Perf,
+                ExpandedPanel::Vpn,
+                ExpandedPanel::Notifications,
+            ]
+        );
+
+        // Disable Focus, Shelf, Perf, Notifications -> only Media and Vpn remain
+        for panel in [
+            ExpandedPanel::Focus,
+            ExpandedPanel::Shelf,
+            ExpandedPanel::Perf,
+            ExpandedPanel::Notifications,
+        ] {
+            ui.widgets.clear();
+            ui.widgets.push(HitItem {
+                rect: RectF { x: 10.0, y: 10.0, w: 38.0, h: 22.0 },
+                action: WidgetAction::ToggleExpandedPanel(panel),
+            });
+            let (eff, _) = ui.on_mouse_down(20.0, 20.0);
+            assert!(eff.iter().any(|e| matches!(e, UiEffect::SaveConfig)));
+        }
+        assert_eq!(
+            ui.enabled_expanded_panels(),
+            vec![ExpandedPanel::Media, ExpandedPanel::Vpn]
+        );
+
+        // Wheel cycling goes Media -> Vpn -> Media, skipping disabled panels
+        ui.widgets.clear();
+        let eff_w1 = ui.on_wheel(-120);
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Vpn);
+        assert!(eff_w1.iter().any(|e| matches!(e, UiEffect::VpnRefresh)));
+        let _ = ui.on_wheel(-120);
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Media);
+
+        // Disabling current panel (Media) auto-switches to remaining enabled panel (Vpn)
+        ui.widgets.push(HitItem {
+            rect: RectF { x: 10.0, y: 10.0, w: 38.0, h: 22.0 },
+            action: WidgetAction::ToggleExpandedPanel(ExpandedPanel::Media),
+        });
+        let _ = ui.on_mouse_down(20.0, 20.0);
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Vpn);
+
+        // Cannot disable the very last enabled panel (Vpn)
+        ui.widgets.clear();
+        ui.widgets.push(HitItem {
+            rect: RectF { x: 10.0, y: 10.0, w: 38.0, h: 22.0 },
+            action: WidgetAction::ToggleExpandedPanel(ExpandedPanel::Vpn),
+        });
+        let (eff_last, _) = ui.on_mouse_down(20.0, 20.0);
+        assert!(eff_last.is_empty());
+        assert_eq!(ui.enabled_expanded_panels(), vec![ExpandedPanel::Vpn]);
+
+        // Reset restores all 6 panels in default order
+        ui.widgets.clear();
+        ui.widgets.push(HitItem {
+            rect: RectF { x: 10.0, y: 10.0, w: 52.0, h: 22.0 },
+            action: WidgetAction::ResetExpandedPanels,
+        });
+        let (eff_rst, _) = ui.on_mouse_down(20.0, 20.0);
+        assert!(eff_rst.iter().any(|e| matches!(e, UiEffect::SaveConfig)));
+        assert_eq!(ui.enabled_expanded_panels(), ExpandedPanel::ALL.to_vec());
+    }
+
+    #[test]
+    fn perf_monitor_records_sparkline_history_formats_net_and_opens_task_mgr() {
+        let hw = HardwareProfile {
+            detected_refresh_hz: 144,
+            effective_fps_target: 144,
+            effective_hit_test_hz: 60,
+            cpu_cores: 8,
+            total_ram_gb: 16.0,
+            app_ram_mb: 12.0,
+        };
+        let mut ui = UiState::new(AppConfig::default(), hw);
+        for i in 1..=30u8 {
+            ui.on_stats_update(SystemStats {
+                cpu_percent: i,
+                ram_percent: 40 + i,
+                ram_total_gb: 16.0,
+                net_rx_bps: 2 * 1024 * 1024,
+                net_tx_bps: 512 * 1024,
+                ..Default::default()
+            });
+        }
+        assert_eq!(ui.cpu_history.len(), 24);
+        assert_eq!(ui.cpu_history[0], 7);
+        assert_eq!(ui.cpu_history[23], 30);
+        assert_eq!(ui.ram_history.len(), 24);
+        assert_eq!(format_net_speed(512), "512 B/s");
+        assert_eq!(format_net_speed(1536), "1.5 KB/s");
+        assert_eq!(format_net_speed(2 * 1024 * 1024), "2.0 MB/s");
+
+        ui.widgets.push(HitItem {
+            rect: RectF { x: 100.0, y: 10.0, w: 72.0, h: 20.0 },
+            action: WidgetAction::OpenSystemMonitor,
+        });
+        let (eff, _) = ui.on_mouse_down(120.0, 15.0);
+        assert!(eff.iter().any(|e| matches!(e, UiEffect::OpenSystemMonitor)));
     }
 }

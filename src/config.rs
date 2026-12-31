@@ -98,6 +98,8 @@ pub struct AppConfig {
     pub start_with_windows: bool,   // launch automatically on Windows login
     pub language: String,           // "en" | "vi" | "zh"
     pub spotify_client_id: String,  // optional Spotify Developer Client ID for OAuth PKCE Like sync
+    pub expanded_panels_order: Vec<String>, // ordered keys: "media", "focus", "shelf", "perf", "notifications", "vpn"
+    pub disabled_expanded_panels: Vec<String>, // hidden expanded panel keys (at least 1 always stays active)
     pub enabled_tabs: Vec<String>,
     pub quick_apps: Vec<QuickApp>,
 }
@@ -185,6 +187,15 @@ impl Default for AppConfig {
             start_with_windows: false,
             language: "en".to_string(),
             spotify_client_id: String::new(),
+            expanded_panels_order: vec![
+                "media".to_string(),
+                "focus".to_string(),
+                "shelf".to_string(),
+                "perf".to_string(),
+                "notifications".to_string(),
+                "vpn".to_string(),
+            ],
+            disabled_expanded_panels: Vec::new(),
             enabled_tabs: vec![
                 "media".to_string(),
                 "timer".to_string(),

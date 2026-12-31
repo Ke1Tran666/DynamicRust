@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -26,6 +27,17 @@ pub struct AudioDevice {
     pub is_headphone: bool,
     pub is_bluetooth: bool,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppAudioSession {
+    pub id: String,
+    pub name: String,
+    pub volume: u32,
+    pub muted: bool,
+    pub is_active: bool,
+}
+
+pub const SUPPORTS_APP_VOLUME: bool = true;
 
 #[allow(dead_code)]
 pub struct AudioSpectrum;
@@ -241,8 +253,170 @@ pub fn set_default_output_device(device_id: &str) -> bool {
     Command::new("pactl")
         .args(["set-default-sink", device_id])
         .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        .is_ok_and(|s| s.success())
+}
+
+fn parse_pactl_quoted(line: &str) -> Option<String> {
+    let eq = line.find('=')?;
+    let val = line[eq + 1..].trim();
+    let trimmed = val.trim_matches('"').trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn parse_pactl_sink_inputs(raw: &str) -> Vec<AppAudioSession> {
+    struct RawInput {
+        idx: String,
+        name: String,
+        binary: String,
+        volume: u32,
+        muted: bool,
+        corked: bool,
+    }
+    let mut items: Vec<RawInput> = Vec::new();
+    let mut cur: Option<RawInput> = None;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Sink Input #") {
+            if let Some(prev) = cur.take() {
+                items.push(prev);
+            }
+            cur = Some(RawInput {
+                idx: rest.trim().to_string(),
+                name: String::new(),
+                binary: String::new(),
+                volume: 100,
+                muted: false,
+                corked: false,
+            });
+            continue;
+        }
+        let Some(entry) = cur.as_mut() else {
+            continue;
+        };
+        if let Some(rest) = trimmed.strip_prefix("Mute:") {
+            entry.muted = rest.trim().eq_ignore_ascii_case("yes");
+        } else if let Some(rest) = trimmed.strip_prefix("Corked:") {
+            entry.corked = rest.trim().eq_ignore_ascii_case("yes");
+        } else if trimmed.starts_with("Volume:") {
+            if let Some(pct) = parse_pactl_percent(trimmed) {
+                entry.volume = pct;
+            }
+        } else if trimmed.starts_with("application.name") {
+            if let Some(v) = parse_pactl_quoted(trimmed) {
+                entry.name = v;
+            }
+        } else if trimmed.starts_with("application.process.binary") {
+            if let Some(v) = parse_pactl_quoted(trimmed) {
+                entry.binary = v;
+            }
+        }
+    }
+    if let Some(last) = cur.take() {
+        items.push(last);
+    }
+
+    let mut grouped: HashMap<String, AppAudioSession> = HashMap::new();
+    for item in items {
+        if item.idx.is_empty() {
+            continue;
+        }
+        let display = if !item.name.is_empty() {
+            item.name
+        } else if !item.binary.is_empty() {
+            item.binary
+        } else {
+            format!("Stream #{}", item.idx)
+        };
+        let key = display.to_ascii_lowercase();
+        let is_active = !item.corked;
+        grouped
+            .entry(key)
+            .and_modify(|existing| {
+                existing.id.push(',');
+                existing.id.push_str(&item.idx);
+                if is_active && !existing.is_active {
+                    existing.is_active = true;
+                    existing.volume = item.volume;
+                } else if is_active == existing.is_active {
+                    existing.volume = existing.volume.max(item.volume);
+                }
+                existing.muted = existing.muted && item.muted;
+            })
+            .or_insert(AppAudioSession {
+                id: item.idx,
+                name: display,
+                volume: item.volume,
+                muted: item.muted,
+                is_active,
+            });
+    }
+
+    let mut list: Vec<AppAudioSession> = grouped.into_values().collect();
+    list.sort_by(|a, b| {
+        b.is_active
+            .cmp(&a.is_active)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    list
+}
+
+pub fn list_app_audio_sessions() -> Vec<AppAudioSession> {
+    let Ok(out) = Command::new("pactl").args(["list", "sink-inputs"]).output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    parse_pactl_sink_inputs(&String::from_utf8_lossy(&out.stdout))
+}
+
+pub fn set_app_audio_volume(ids_csv: &str, level: u32) -> bool {
+    let lvl = level.min(100);
+    let pct = format!("{lvl}%");
+    let mut ok = false;
+    for raw_id in ids_csv.split(',') {
+        let id = raw_id.trim();
+        if id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        if Command::new("pactl")
+            .args(["set-sink-input-volume", id, &pct])
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            if lvl > 0 {
+                let _ = Command::new("pactl")
+                    .args(["set-sink-input-mute", id, "0"])
+                    .status();
+            }
+            ok = true;
+        }
+    }
+    ok
+}
+
+pub fn set_app_audio_mute(ids_csv: &str, muted: bool) -> bool {
+    let flag = if muted { "1" } else { "0" };
+    let mut ok = false;
+    for raw_id in ids_csv.split(',') {
+        let id = raw_id.trim();
+        if id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        if Command::new("pactl")
+            .args(["set-sink-input-mute", id, flag])
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            ok = true;
+        }
+    }
+    ok
 }
 
 pub enum AudioCmd {
@@ -250,6 +424,9 @@ pub enum AudioCmd {
     ToggleMute,
     RefreshDevices,
     SetDefaultDevice(String),
+    RefreshAppSessions,
+    SetAppVolume(String, u32),
+    SetAppMute(String, bool),
 }
 
 pub struct AudioCommander {
@@ -260,8 +437,10 @@ impl AudioCommander {
     pub fn start(
         wake_volume: Arc<dyn Fn(bool) + Send + Sync>,
         wake_devices: Arc<dyn Fn() + Send + Sync>,
+        wake_app_sessions: Arc<dyn Fn() + Send + Sync>,
         volume_latest: Arc<Mutex<VolumeState>>,
         devices_latest: Arc<Mutex<Vec<AudioDevice>>>,
+        app_sessions_latest: Arc<Mutex<Vec<AppAudioSession>>>,
     ) -> Self {
         let (tx, rx) = std::sync::mpsc::channel::<AudioCmd>();
         let _ = std::thread::Builder::new()
@@ -273,12 +452,22 @@ impl AudioCommander {
                     let mut toggle = false;
                     let mut refresh_devs = false;
                     let mut set_dev: Option<String> = None;
+                    let mut refresh_apps = false;
+                    let mut app_vols: HashMap<String, u32> = HashMap::new();
+                    let mut app_mutes: HashMap<String, bool> = HashMap::new();
 
                     let mut fold = |c: AudioCmd| match c {
                         AudioCmd::SetVolume(v) => last_vol = Some(v),
                         AudioCmd::ToggleMute => toggle = !toggle,
                         AudioCmd::RefreshDevices => refresh_devs = true,
                         AudioCmd::SetDefaultDevice(id) => set_dev = Some(id),
+                        AudioCmd::RefreshAppSessions => refresh_apps = true,
+                        AudioCmd::SetAppVolume(id, lvl) => {
+                            app_vols.insert(id, lvl);
+                        }
+                        AudioCmd::SetAppMute(id, m) => {
+                            app_mutes.insert(id, m);
+                        }
                     };
                     fold(first);
                     while let Ok(more) = rx.try_recv() {
@@ -319,6 +508,19 @@ impl AudioCommander {
                             *g = devs;
                         }
                         wake_devices();
+                    }
+                    for (id, lvl) in app_vols {
+                        let _ = set_app_audio_volume(&id, lvl);
+                    }
+                    for (id, m) in app_mutes {
+                        let _ = set_app_audio_mute(&id, m);
+                    }
+                    if refresh_apps {
+                        let apps = list_app_audio_sessions();
+                        if let Ok(mut g) = app_sessions_latest.lock() {
+                            *g = apps;
+                        }
+                        wake_app_sessions();
                     }
                 }
             });
@@ -428,5 +630,43 @@ mod tests {
         let sample = "Volume: front-left: 42598 /  65% / -11.24 dB,   front-right: 42598 /  65% / -11.24 dB";
         assert_eq!(parse_pactl_percent(sample), Some(65));
         assert_eq!(parse_pactl_percent("Volume: mono: 98304 / 150%"), Some(100));
+    }
+
+    #[test]
+    fn parses_pactl_sink_inputs_and_groups_by_app() {
+        let sample = "\
+Sink Input #42
+\tCorked: no
+\tMute: no
+\tVolume: front-left: 52428 /  80% / -5.81 dB
+\tProperties:
+\t\tapplication.name = \"Google Chrome\"
+\t\tapplication.process.binary = \"chrome\"
+
+Sink Input #45
+\tCorked: yes
+\tMute: yes
+\tVolume: front-left: 32768 /  50% / -18.06 dB
+\tProperties:
+\t\tapplication.name = \"Google Chrome\"
+\t\tapplication.process.binary = \"chrome\"
+
+Sink Input #50
+\tCorked: no
+\tMute: yes
+\tVolume: front-left: 65536 / 100% / 0.00 dB
+\tProperties:
+\t\tapplication.name = \"Spotify\"
+";
+        let apps = parse_pactl_sink_inputs(sample);
+        assert_eq!(apps.len(), 2);
+        assert_eq!(apps[0].name, "Google Chrome");
+        assert_eq!(apps[0].id, "42,45");
+        assert_eq!(apps[0].volume, 80);
+        assert!(!apps[0].muted);
+        assert!(apps[0].is_active);
+        assert_eq!(apps[1].name, "Spotify");
+        assert_eq!(apps[1].volume, 100);
+        assert!(apps[1].muted);
     }
 }

@@ -13,6 +13,7 @@ pub struct GpuStat {
     pub util_percent: u8,
     pub mem_used_gb: f32,
     pub mem_total_gb: f32,
+    pub temp_c: Option<u8>,
     #[allow(dead_code)]
     pub is_dedicated: bool,
 }
@@ -27,6 +28,8 @@ pub struct SystemStats {
     pub ram_used_gb: f32,
     pub ram_total_gb: f32,
     pub gpus: Vec<GpuStat>,
+    pub net_rx_bps: u64,
+    pub net_tx_bps: u64,
     pub camera_active: bool,
     pub mic_active: bool,
 }
@@ -42,6 +45,8 @@ impl Default for SystemStats {
             ram_used_gb: 0.0,
             ram_total_gb: 0.0,
             gpus: Vec::new(),
+            net_rx_bps: 0,
+            net_tx_bps: 0,
             camera_active: false,
             mic_active: false,
         }
@@ -550,6 +555,9 @@ fn parse_ioreg_ioaccelerator(raw: &str, system_ram_gb: f32) -> Vec<GpuStat> {
         } else {
             system_ram_gb
         };
+        let temp_c = extract_ioreg_u64(blk, "Temperature(C)")
+            .filter(|&c| (1..=130).contains(&c))
+            .map(|c| c as u8);
         gpus.push(GpuStat {
             name,
             util_percent: util,
@@ -559,6 +567,7 @@ fn parse_ioreg_ioaccelerator(raw: &str, system_ram_gb: f32) -> Vec<GpuStat> {
                 mem_used_gb
             },
             mem_total_gb,
+            temp_c,
             is_dedicated,
         });
     }
@@ -576,6 +585,63 @@ fn sample_gpus(system_ram_gb: f32) -> Vec<GpuStat> {
         return Vec::new();
     }
     parse_ioreg_ioaccelerator(&String::from_utf8_lossy(&out.stdout), system_ram_gb)
+}
+
+fn parse_macos_netstat_ibn_totals(raw: &str) -> (u64, u64) {
+    let mut rx_total = 0u64;
+    let mut tx_total = 0u64;
+    for line in raw.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 10 {
+            continue;
+        }
+        let iface = cols[0];
+        if iface.starts_with("lo") || !cols[2].starts_with("<Link#") {
+            continue;
+        }
+        rx_total = rx_total.saturating_add(cols[6].parse::<u64>().unwrap_or(0));
+        tx_total = tx_total.saturating_add(cols[9].parse::<u64>().unwrap_or(0));
+    }
+    (rx_total, tx_total)
+}
+
+#[derive(Default)]
+struct NetSampler {
+    prev: Option<(u64, u64, std::time::Instant)>,
+}
+
+impl NetSampler {
+    fn sample(&mut self) -> (u64, u64) {
+        let Ok(out) = Command::new("/usr/sbin/netstat").args(["-ibn"]).output() else {
+            return (0, 0);
+        };
+        if !out.status.success() {
+            return (0, 0);
+        }
+        let (rx, tx) = parse_macos_netstat_ibn_totals(&String::from_utf8_lossy(&out.stdout));
+        let now = std::time::Instant::now();
+        let rates = if let Some((prx, ptx, prev_at)) = self.prev {
+            let secs = now.duration_since(prev_at).as_secs_f64();
+            if secs >= 0.2 {
+                (
+                    (rx.saturating_sub(prx) as f64 / secs).round() as u64,
+                    (tx.saturating_sub(ptx) as f64 / secs).round() as u64,
+                )
+            } else {
+                (0, 0)
+            }
+        } else {
+            (0, 0)
+        };
+        self.prev = Some((rx, tx, now));
+        rates
+    }
+}
+
+pub fn open_system_monitor() {
+    let _ = Command::new("/usr/bin/open")
+        .args(["-a", "Activity Monitor"])
+        .spawn();
 }
 
 pub fn open_file_path(path: &str) {
@@ -611,6 +677,7 @@ pub fn start_system_monitor(
         .stack_size(256 * 1024)
         .spawn(move || {
             let mut cpu = CpuSampler::default();
+            let mut net = NetSampler::default();
             let mut last_bat_at: Option<std::time::Instant> = None;
             let mut cached_power = (false, 100u8, true);
             let mut prev_want_sys = false;
@@ -621,6 +688,7 @@ pub fn start_system_monitor(
 
                 if !want_sys && prev_want_sys {
                     cpu = CpuSampler::default();
+                    net = NetSampler::default();
                 }
                 prev_want_sys = want_sys;
 
@@ -643,13 +711,22 @@ pub fn start_system_monitor(
                 } else {
                     (false, 100, true)
                 };
-                let (cpu_percent, ram_percent, ram_used_gb, ram_total_gb, gpus) = if want_sys {
+                let (
+                    cpu_percent,
+                    ram_percent,
+                    ram_used_gb,
+                    ram_total_gb,
+                    gpus,
+                    net_rx_bps,
+                    net_tx_bps,
+                ) = if want_sys {
                     let c = cpu.sample();
                     let (rp, ru, rt) = read_memory();
                     let gpus = sample_gpus(rt);
-                    (c, rp, ru, rt, gpus)
+                    let (rx, tx) = net.sample();
+                    (c, rp, ru, rt, gpus, rx, tx)
                 } else {
-                    (0, 0, 0.0, 0.0, Vec::new())
+                    (0, 0, 0.0, 0.0, Vec::new(), 0, 0)
                 };
                 let (camera_active, mic_active) = if want_priv {
                     (is_camera_active(), is_mic_active())
@@ -666,6 +743,8 @@ pub fn start_system_monitor(
                     ram_used_gb,
                     ram_total_gb,
                     gpus,
+                    net_rx_bps,
+                    net_tx_bps,
                     camera_active,
                     mic_active,
                 };

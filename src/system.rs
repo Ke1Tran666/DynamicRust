@@ -62,6 +62,7 @@ pub struct GpuStat {
     pub util_percent: u8,
     pub mem_used_gb: f32,
     pub mem_total_gb: f32,
+    pub temp_c: Option<u8>,
     #[allow(dead_code)]
     pub is_dedicated: bool,
 }
@@ -76,6 +77,8 @@ pub struct SystemStats {
     pub ram_used_gb: f32,
     pub ram_total_gb: f32,
     pub gpus: Vec<GpuStat>,
+    pub net_rx_bps: u64,
+    pub net_tx_bps: u64,
     pub camera_active: bool,
     pub mic_active: bool,
 }
@@ -91,6 +94,8 @@ impl Default for SystemStats {
             ram_used_gb: 0.0,
             ram_total_gb: 0.0,
             gpus: Vec::new(),
+            net_rx_bps: 0,
+            net_tx_bps: 0,
             camera_active: false,
             mic_active: false,
         }
@@ -1051,16 +1056,116 @@ impl Drop for PdhApi {
     }
 }
 
-/// Multi-GPU live telemetry sampler using DXGI (all physical adapters) + `pdh.dll`
-/// (`\GPU Engine(*)\Utilization Percentage` & `\GPU Adapter Memory(*)\Dedicated/Shared Usage`),
-/// matching Windows Task Manager across Intel, AMD & NVIDIA GPUs with zero external tools!
+type FnNvmlInit = unsafe extern "C" fn() -> i32;
+type FnNvmlShutdown = unsafe extern "C" fn() -> i32;
+type FnNvmlDeviceGetCount = unsafe extern "C" fn(*mut u32) -> i32;
+type FnNvmlDeviceGetHandleByIndex = unsafe extern "C" fn(u32, *mut *mut c_void) -> i32;
+type FnNvmlDeviceGetName = unsafe extern "C" fn(*mut c_void, *mut u8, u32) -> i32;
+type FnNvmlDeviceGetTemperature = unsafe extern "C" fn(*mut c_void, u32, *mut u32) -> i32;
+
+/// Zero-subprocess optional NVIDIA Management Library (`nvml.dll`) reader for live GPU temperature.
+struct NvmlApi {
+    module: HMODULE,
+    shutdown: FnNvmlShutdown,
+    get_count: FnNvmlDeviceGetCount,
+    get_handle: FnNvmlDeviceGetHandleByIndex,
+    get_name: FnNvmlDeviceGetName,
+    get_temp: FnNvmlDeviceGetTemperature,
+}
+
+impl NvmlApi {
+    fn load() -> Option<Self> {
+        unsafe {
+            let module = LoadLibraryW(w!("nvml.dll")).ok()?;
+            let init_p = GetProcAddress(module, s!("nvmlInit_v2"))?;
+            let shut_p = GetProcAddress(module, s!("nvmlShutdown"))?;
+            let cnt_p = GetProcAddress(module, s!("nvmlDeviceGetCount_v2"))?;
+            let hnd_p = GetProcAddress(module, s!("nvmlDeviceGetHandleByIndex_v2"))?;
+            let name_p = GetProcAddress(module, s!("nvmlDeviceGetName"))?;
+            let temp_p = GetProcAddress(module, s!("nvmlDeviceGetTemperature"))?;
+            type FarProc = unsafe extern "system" fn() -> isize;
+            let init = std::mem::transmute::<FarProc, FnNvmlInit>(init_p);
+            if init() != 0 {
+                let _ = FreeLibrary(module);
+                return None;
+            }
+            Some(Self {
+                module,
+                shutdown: std::mem::transmute::<FarProc, FnNvmlShutdown>(shut_p),
+                get_count: std::mem::transmute::<FarProc, FnNvmlDeviceGetCount>(cnt_p),
+                get_handle: std::mem::transmute::<FarProc, FnNvmlDeviceGetHandleByIndex>(hnd_p),
+                get_name: std::mem::transmute::<FarProc, FnNvmlDeviceGetName>(name_p),
+                get_temp: std::mem::transmute::<FarProc, FnNvmlDeviceGetTemperature>(temp_p),
+            })
+        }
+    }
+
+    fn sample_temps(&self) -> Vec<(String, u8)> {
+        let mut out = Vec::new();
+        unsafe {
+            let mut count: u32 = 0;
+            if (self.get_count)(&mut count) != 0 {
+                return out;
+            }
+            for i in 0..count.min(8) {
+                let mut dev: *mut c_void = std::ptr::null_mut();
+                if (self.get_handle)(i, &mut dev) != 0 || dev.is_null() {
+                    continue;
+                }
+                let mut temp: u32 = 0;
+                if (self.get_temp)(dev, 0, &mut temp) != 0 || temp == 0 || temp > 130 {
+                    continue;
+                }
+                let mut name_buf = [0u8; 96];
+                let name = if (self.get_name)(dev, name_buf.as_mut_ptr(), name_buf.len() as u32) == 0
+                {
+                    let end = name_buf.iter().position(|&b| b == 0).unwrap_or(name_buf.len());
+                    clean_gpu_name(&String::from_utf8_lossy(&name_buf[..end]))
+                } else {
+                    String::new()
+                };
+                out.push((name, temp as u8));
+            }
+        }
+        out
+    }
+}
+
+impl Drop for NvmlApi {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = (self.shutdown)();
+            let _ = FreeLibrary(self.module);
+        }
+    }
+}
+
+pub fn open_system_monitor() {
+    unsafe {
+        let _ = ShellExecuteW(
+            HWND::default(),
+            w!("open"),
+            w!("taskmgr.exe"),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+/// Multi-GPU + Network live telemetry sampler using DXGI (all physical adapters) + `pdh.dll`
+/// (`\GPU Engine(*)`, `\GPU Adapter Memory(*)`, `\Network Interface(*)\Bytes Received/Sent/sec`)
+/// + optional `nvml.dll` GPU temperatures, with zero subprocesses!
 struct GpuSampler {
     adapters: Vec<GpuAdapterInfo>,
     pdh: Option<PdhApi>,
+    nvml: Option<NvmlApi>,
     query: isize,
     util_counter: isize,
     ded_counter: isize,
     shr_counter: isize,
+    net_rx_counter: isize,
+    net_tx_counter: isize,
     seeded: bool,
     buf: Vec<u8>,
 }
@@ -1068,19 +1173,23 @@ struct GpuSampler {
 impl GpuSampler {
     fn new() -> Self {
         let adapters = enumerate_hardware_gpus();
+        let has_nvidia = adapters
+            .iter()
+            .any(|a| a.name.to_ascii_lowercase().contains("nvidia"));
+        let nvml = if has_nvidia { NvmlApi::load() } else { None };
         let mut s = Self {
             adapters,
             pdh: None,
+            nvml,
             query: 0,
             util_counter: 0,
             ded_counter: 0,
             shr_counter: 0,
+            net_rx_counter: 0,
+            net_tx_counter: 0,
             seeded: false,
             buf: Vec::new(),
         };
-        if s.adapters.is_empty() {
-            return s;
-        }
         if let Some(pdh) = PdhApi::load() {
             unsafe {
                 let mut query: isize = 0;
@@ -1088,29 +1197,47 @@ impl GpuSampler {
                     let mut util_c: isize = 0;
                     let mut ded_c: isize = 0;
                     let mut shr_c: isize = 0;
+                    let mut rx_c: isize = 0;
+                    let mut tx_c: isize = 0;
+                    if !s.adapters.is_empty() {
+                        let _ = (pdh.add_english_counter)(
+                            query,
+                            w!(r"\GPU Engine(*)\Utilization Percentage").as_ptr(),
+                            0,
+                            &mut util_c,
+                        );
+                        let _ = (pdh.add_english_counter)(
+                            query,
+                            w!(r"\GPU Adapter Memory(*)\Dedicated Usage").as_ptr(),
+                            0,
+                            &mut ded_c,
+                        );
+                        let _ = (pdh.add_english_counter)(
+                            query,
+                            w!(r"\GPU Adapter Memory(*)\Shared Usage").as_ptr(),
+                            0,
+                            &mut shr_c,
+                        );
+                    }
                     let _ = (pdh.add_english_counter)(
                         query,
-                        w!(r"\GPU Engine(*)\Utilization Percentage").as_ptr(),
+                        w!(r"\Network Interface(*)\Bytes Received/sec").as_ptr(),
                         0,
-                        &mut util_c,
+                        &mut rx_c,
                     );
                     let _ = (pdh.add_english_counter)(
                         query,
-                        w!(r"\GPU Adapter Memory(*)\Dedicated Usage").as_ptr(),
+                        w!(r"\Network Interface(*)\Bytes Sent/sec").as_ptr(),
                         0,
-                        &mut ded_c,
-                    );
-                    let _ = (pdh.add_english_counter)(
-                        query,
-                        w!(r"\GPU Adapter Memory(*)\Shared Usage").as_ptr(),
-                        0,
-                        &mut shr_c,
+                        &mut tx_c,
                     );
                     let _ = (pdh.collect)(query);
                     s.query = query;
                     s.util_counter = util_c;
                     s.ded_counter = ded_c;
                     s.shr_counter = shr_c;
+                    s.net_rx_counter = rx_c;
+                    s.net_tx_counter = tx_c;
                     s.pdh = Some(pdh);
                 }
             }
@@ -1177,16 +1304,35 @@ impl GpuSampler {
         results
     }
 
-    fn sample(&mut self) -> Vec<GpuStat> {
-        if self.adapters.is_empty() {
-            return Vec::new();
-        }
+    fn sample(&mut self) -> (Vec<GpuStat>, u64, u64) {
         if let Some(ref pdh) = self.pdh {
             if self.query != 0 {
                 unsafe {
                     let _ = (pdh.collect)(self.query);
                 }
             }
+        }
+
+        let mut net_rx = 0.0f64;
+        let mut net_tx = 0.0f64;
+        if self.seeded {
+            for (inst, val) in self.read_counter_array(self.net_rx_counter) {
+                let low = inst.to_ascii_lowercase();
+                if !low.contains("loopback") && !low.contains("isatap") {
+                    net_rx += val;
+                }
+            }
+            for (inst, val) in self.read_counter_array(self.net_tx_counter) {
+                let low = inst.to_ascii_lowercase();
+                if !low.contains("loopback") && !low.contains("isatap") {
+                    net_tx += val;
+                }
+            }
+        }
+
+        if self.adapters.is_empty() {
+            self.seeded = true;
+            return (Vec::new(), net_rx.round().max(0.0) as u64, net_tx.round().max(0.0) as u64);
         }
 
         // Sum utilization across all processes per (LUID, engine), then take MAX across engines per GPU
@@ -1225,8 +1371,16 @@ impl GpuSampler {
             }
         }
 
+        let nv_temps = self
+            .nvml
+            .as_ref()
+            .map(NvmlApi::sample_temps)
+            .unwrap_or_default();
+        let mut nv_idx = 0usize;
+
         const GB: f64 = 1024.0 * 1024.0 * 1024.0;
-        self.adapters
+        let gpus = self
+            .adapters
             .iter()
             .map(|a| {
                 let util = gpu_util
@@ -1243,15 +1397,33 @@ impl GpuSampler {
                     let used = if shr_gb > 0.01 { shr_gb } else { ded_gb };
                     (used.min(a.shared_total_gb), a.shared_total_gb)
                 };
+                let temp_c = if a.name.to_ascii_lowercase().contains("nvidia") {
+                    let low = a.name.to_ascii_lowercase();
+                    let by_name = nv_temps
+                        .iter()
+                        .find(|(n, _)| !n.is_empty() && n.to_ascii_lowercase() == low)
+                        .map(|(_, t)| *t);
+                    let t = by_name.or_else(|| nv_temps.get(nv_idx).map(|(_, t)| *t));
+                    nv_idx += 1;
+                    t
+                } else {
+                    None
+                };
                 GpuStat {
                     name: a.name.clone(),
                     util_percent: util,
                     mem_used_gb,
                     mem_total_gb,
+                    temp_c,
                     is_dedicated: a.is_dedicated,
                 }
             })
-            .collect()
+            .collect();
+        (
+            gpus,
+            net_rx.round().max(0.0) as u64,
+            net_tx.round().max(0.0) as u64,
+        )
     }
 }
 
@@ -1351,16 +1523,27 @@ pub fn start_system_monitor(
                     } else {
                         (false, 100, true)
                     };
-                    let (cpu_percent, ram_percent, ram_used_gb, ram_total_gb, gpus) = if want_sys {
+                    let (
+                        cpu_percent,
+                        ram_percent,
+                        ram_used_gb,
+                        ram_total_gb,
+                        gpus,
+                        net_rx_bps,
+                        net_tx_bps,
+                    ) = if want_sys {
                         let cpu = sampler.sample_percent();
                         let (rp, ru, rt) = read_memory();
                         if gpu_sampler.is_none() {
                             gpu_sampler = Some(GpuSampler::new());
                         }
-                        let gpus = gpu_sampler.as_mut().map(|g| g.sample()).unwrap_or_default();
-                        (cpu, rp, ru, rt, gpus)
+                        let (gpus, rx, tx) = gpu_sampler
+                            .as_mut()
+                            .map(|g| g.sample())
+                            .unwrap_or_else(|| (Vec::new(), 0, 0));
+                        (cpu, rp, ru, rt, gpus, rx, tx)
                     } else {
-                        (0, 0, 0.0, 0.0, Vec::new())
+                        (0, 0, 0.0, 0.0, Vec::new(), 0, 0)
                     };
                     let (camera_active, mic_active) = if want_priv {
                         let priv_interval = if reg_watcher.is_some() { 15 } else { 3 };
@@ -1390,6 +1573,8 @@ pub fn start_system_monitor(
                         ram_used_gb,
                         ram_total_gb,
                         gpus,
+                        net_rx_bps,
+                        net_tx_bps,
                         camera_active,
                         mic_active,
                     };

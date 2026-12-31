@@ -1147,12 +1147,10 @@ mod platform {
         } else {
             &["/usr/sbin/openvpn", "/usr/bin/openvpn", "openvpn"]
         };
-        for &bin in candidates {
-            if Command::new(bin).arg("--version").output().is_ok() {
-                return Some(bin);
-            }
-        }
-        None
+        candidates
+            .iter()
+            .copied()
+            .find(|&bin| Command::new(bin).arg("--version").output().is_ok())
     }
 
     #[cfg(target_os = "linux")]
