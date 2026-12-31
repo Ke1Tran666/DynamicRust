@@ -9,6 +9,7 @@ use crate::renderer::NativeRenderer;
 use crate::system::{self, SystemController};
 use crate::tray::{CMD_OPEN_STUDIO, CMD_QUIT, CMD_TOGGLE_VISIBLE};
 use crate::ui::{SystemHudKind, UiEffect, UiState, CANVAS_H, CANVAS_W};
+use crate::vpn::{self, VpnCommand, VpnController};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
@@ -26,8 +27,10 @@ use objc2_foundation::{NSObject, NSObjectProtocol, NSRunLoop, NSString, NSTimer}
 use objc2_quartz_core::{CALayer, CATransaction};
 use std::cell::RefCell;
 use std::fs::{File, OpenOptions};
+use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -40,7 +43,34 @@ enum AppEvent {
     AudioDevicesUpdated,
     StatsUpdated,
     NotifUpdated,
+    VpnUpdated,
+    SpotifyAuthDone,
     TrayCmd(u32),
+}
+
+fn macos_copy_clipboard(text: &str) {
+    if let Ok(mut child) = Command::new("/usr/bin/pbcopy")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        let _ = child.wait();
+    }
+}
+
+fn macos_paste_clipboard() -> Option<String> {
+    let out = Command::new("/usr/bin/pbpaste").output().ok()?;
+    if out.status.success() {
+        let txt = String::from_utf8_lossy(&out.stdout).into_owned();
+        if !txt.is_empty() {
+            return Some(txt);
+        }
+    }
+    None
 }
 
 struct SingleInstanceLock {
@@ -86,6 +116,7 @@ struct MacApp {
     lyrics_ctrl: LyricsController,
     notif_ctrl: NotificationController,
     sys_ctrl: SystemController,
+    vpn_ctrl: VpnController,
     volume_latest: Arc<Mutex<VolumeState>>,
     audio_devices_latest: Arc<Mutex<Vec<AudioDevice>>>,
     audio_devices_seeded: bool,
@@ -645,6 +676,16 @@ impl MacApp {
                         self.ui.on_notification(b);
                     }
                 }
+                AppEvent::VpnUpdated => {
+                    let snap = self.vpn_ctrl.latest.lock().ok().map(|s| s.clone());
+                    if let Some(s) = snap {
+                        self.ui.on_vpn_update(s);
+                    }
+                }
+                AppEvent::SpotifyAuthDone => {
+                    self.ui.spotify_connected = crate::spotify_auth::is_connected();
+                    self.ui.dirty = true;
+                }
                 AppEvent::TrayCmd(cmd) => match cmd {
                     CMD_TOGGLE_VISIBLE => {
                         self.visible = !self.visible;
@@ -818,15 +859,48 @@ impl MacApp {
                     self.reposition_window();
                     self.ui.dirty = true;
                 }
-                UiEffect::PasteFocusedField
-                | UiEffect::CopyText(_)
-                | UiEffect::SpotifyConnect
-                | UiEffect::SpotifyDisconnect
-                | UiEffect::VpnRefresh
-                | UiEffect::VpnConnectAuto
-                | UiEffect::VpnConnectServer(_)
-                | UiEffect::VpnCheckSteam
-                | UiEffect::VpnDisconnect => {}
+                UiEffect::PasteFocusedField => {
+                    if let Some(text) = macos_paste_clipboard() {
+                        self.ui.paste_into_focused_field(&text);
+                        self.ui.dirty = true;
+                    }
+                }
+                UiEffect::CopyText(text) => {
+                    macos_copy_clipboard(&text);
+                }
+                UiEffect::SpotifyConnect => {
+                    let cid = if self.ui.focused_field == Some(crate::ui::FieldId::SpotifyClientId)
+                    {
+                        self.ui.edit_buffer.trim().to_string()
+                    } else {
+                        self.ui.config.spotify_client_id.trim().to_string()
+                    };
+                    if !cid.is_empty() {
+                        self.ui.config.spotify_client_id = cid.clone();
+                        self.ui.focused_field = None;
+                        let _ = config::save_config(&self.ui.config);
+                        let tx = self.ev_tx.clone();
+                        crate::spotify_auth::start_oauth_login(
+                            cid,
+                            Box::new(move |_| {
+                                let _ = tx.send(AppEvent::SpotifyAuthDone);
+                            }),
+                        );
+                    }
+                }
+                UiEffect::SpotifyDisconnect => {
+                    crate::spotify_auth::disconnect();
+                    self.ui.spotify_connected = false;
+                    self.ui.spotify_liked_local = None;
+                    self.ui.dirty = true;
+                }
+                UiEffect::VpnRefresh => self.vpn_ctrl.send(VpnCommand::Refresh),
+                UiEffect::VpnConnectAuto => self.vpn_ctrl.send(VpnCommand::ConnectAuto),
+                UiEffect::VpnConnectServer(srv) => {
+                    self.vpn_ctrl.send(VpnCommand::ConnectServer(srv))
+                }
+                UiEffect::VpnCheckSteam => self.vpn_ctrl.send(VpnCommand::CheckSteam),
+                UiEffect::VpnDisconnect => self.vpn_ctrl.send(VpnCommand::Disconnect),
             }
         }
     }
@@ -1133,6 +1207,7 @@ pub fn run() {
         cfg.show_battery,
         cfg.show_privacy_dots,
     );
+    let vpn_ctrl = vpn::start_vpn_service(make_wake(ev_tx.clone(), || AppEvent::VpnUpdated));
 
     let volume_latest = Arc::new(Mutex::new(VolumeState::default()));
     let audio_devices_latest = Arc::new(Mutex::new(Vec::<AudioDevice>::new()));
@@ -1166,6 +1241,7 @@ pub fn run() {
         lyrics_ctrl,
         notif_ctrl,
         sys_ctrl,
+        vpn_ctrl,
         volume_latest,
         audio_devices_latest,
         audio_devices_seeded: false,

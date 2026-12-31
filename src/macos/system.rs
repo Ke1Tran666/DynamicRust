@@ -458,6 +458,126 @@ pub fn read_laptop_brightness() -> Option<u8> {
     None
 }
 
+fn clean_gpu_name(raw: &str) -> String {
+    let cleaned = raw
+        .replace("(R)", "")
+        .replace("(TM)", "")
+        .replace("®", "")
+        .replace("™", "");
+    let mut out = String::with_capacity(cleaned.len());
+    let mut prev_sp = false;
+    for ch in cleaned.trim().chars() {
+        if ch.is_whitespace() {
+            if !prev_sp {
+                out.push(' ');
+                prev_sp = true;
+            }
+        } else {
+            out.push(ch);
+            prev_sp = false;
+        }
+    }
+    out
+}
+
+fn extract_ioreg_u64(text: &str, key: &str) -> Option<u64> {
+    let pat = format!("\"{key}\"=");
+    let pos = text.find(&pat)?;
+    let rest = text[pos + pat.len()..].trim_start();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u64>().ok()
+}
+
+fn extract_ioreg_quoted_str(text: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{key}\"");
+    let pos = text.find(&pat)?;
+    let after = text[pos + pat.len()..].trim_start();
+    let after_eq = after.strip_prefix('=')?.trim_start();
+    let inner = after_eq.strip_prefix('"')?;
+    let end = inner.find('"')?;
+    Some(inner[..end].to_string())
+}
+
+fn parse_ioreg_ioaccelerator(raw: &str, system_ram_gb: f32) -> Vec<GpuStat> {
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let mut gpus = Vec::new();
+    let mut blocks: Vec<&str> = Vec::new();
+    let mut starts: Vec<usize> = Vec::new();
+    for (idx, line) in raw.match_indices("+-o ") {
+        if line == "+-o " {
+            starts.push(idx);
+        }
+    }
+    for i in 0..starts.len() {
+        let s = starts[i];
+        let e = if i + 1 < starts.len() {
+            starts[i + 1]
+        } else {
+            raw.len()
+        };
+        blocks.push(&raw[s..e]);
+    }
+    if blocks.is_empty() && !raw.trim().is_empty() {
+        blocks.push(raw);
+    }
+
+    for blk in blocks {
+        if !blk.contains("PerformanceStatistics") && !blk.contains("IOClass") {
+            continue;
+        }
+        let raw_name = extract_ioreg_quoted_str(blk, "model")
+            .or_else(|| extract_ioreg_quoted_str(blk, "IOClass"))
+            .unwrap_or_else(|| format!("GPU {}", gpus.len()));
+        let name = clean_gpu_name(&raw_name);
+        if name.is_empty() {
+            continue;
+        }
+        let util = extract_ioreg_u64(blk, "Device Utilization %")
+            .or_else(|| extract_ioreg_u64(blk, "Renderer Utilization %"))
+            .unwrap_or(0)
+            .min(100) as u8;
+        let vram_used_b = extract_ioreg_u64(blk, "vramUsedBytes")
+            .or_else(|| extract_ioreg_u64(blk, "In use system memory"))
+            .or_else(|| extract_ioreg_u64(blk, "Alloc system memory"))
+            .unwrap_or(0);
+        let vram_total_b = extract_ioreg_u64(blk, "vramTotalBytes")
+            .or_else(|| extract_ioreg_u64(blk, "VRAM,totalMB").map(|mb| mb * 1024 * 1024))
+            .unwrap_or(0);
+        let is_dedicated = vram_total_b >= 512 * 1024 * 1024;
+        let mem_used_gb = (vram_used_b as f64 / GB) as f32;
+        let mem_total_gb = if vram_total_b > 0 {
+            (vram_total_b as f64 / GB) as f32
+        } else {
+            system_ram_gb
+        };
+        gpus.push(GpuStat {
+            name,
+            util_percent: util,
+            mem_used_gb: if mem_total_gb > 0.05 {
+                mem_used_gb.min(mem_total_gb)
+            } else {
+                mem_used_gb
+            },
+            mem_total_gb,
+            is_dedicated,
+        });
+    }
+    gpus
+}
+
+fn sample_gpus(system_ram_gb: f32) -> Vec<GpuStat> {
+    let Ok(out) = Command::new("/usr/sbin/ioreg")
+        .args(["-r", "-d", "1", "-w", "0", "-c", "IOAccelerator"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    parse_ioreg_ioaccelerator(&String::from_utf8_lossy(&out.stdout), system_ram_gb)
+}
+
 pub fn open_file_path(path: &str) {
     if !path.trim().is_empty() {
         let _ = Command::new("/usr/bin/open").arg(path).spawn();
@@ -523,12 +643,13 @@ pub fn start_system_monitor(
                 } else {
                     (false, 100, true)
                 };
-                let (cpu_percent, ram_percent, ram_used_gb, ram_total_gb) = if want_sys {
+                let (cpu_percent, ram_percent, ram_used_gb, ram_total_gb, gpus) = if want_sys {
                     let c = cpu.sample();
                     let (rp, ru, rt) = read_memory();
-                    (c, rp, ru, rt)
+                    let gpus = sample_gpus(rt);
+                    (c, rp, ru, rt, gpus)
                 } else {
-                    (0, 0, 0.0, 0.0)
+                    (0, 0, 0.0, 0.0, Vec::new())
                 };
                 let (camera_active, mic_active) = if want_priv {
                     (is_camera_active(), is_mic_active())
@@ -544,7 +665,7 @@ pub fn start_system_monitor(
                     ram_percent,
                     ram_used_gb,
                     ram_total_gb,
-                    gpus: Vec::new(),
+                    gpus,
                     camera_active,
                     mic_active,
                 };
@@ -595,5 +716,23 @@ mod tests {
 
         let charging = "Now drawing from 'AC Power'\n -InternalBattery-0 (id=123456)\t92%; charging; 0:18 remaining present: true\n";
         assert_eq!(parse_pmset_battery(charging), (true, 92, true));
+    }
+
+    #[test]
+    fn parses_macos_ioreg_ioaccelerator_gpu() {
+        let sample = r#"
++-o AGXAcceleratorG15G  <class AGXAcceleratorG15G, id 0x100000501>
+  {
+    "IOClass" = "AGXAcceleratorG15G"
+    "model" = "Apple M3 Pro"
+    "PerformanceStatistics" = {"Device Utilization %"=42,"In use system memory"=2147483648,"Alloc system memory"=3221225472}
+  }
+"#;
+        let gpus = parse_ioreg_ioaccelerator(sample, 18.0);
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0].name, "Apple M3 Pro");
+        assert_eq!(gpus[0].util_percent, 42);
+        assert!((gpus[0].mem_used_gb - 2.0).abs() < 0.01);
+        assert!((gpus[0].mem_total_gb - 18.0).abs() < 0.01);
     }
 }

@@ -1,9 +1,11 @@
+use std::collections::HashSet;
 use std::ffi::CString;
 use std::fs;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicI16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -379,6 +381,191 @@ pub fn read_laptop_brightness() -> Option<u8> {
     read_brightness_from(&path, max_b)
 }
 
+fn clean_gpu_name(raw: &str) -> String {
+    let cleaned = raw
+        .replace("(R)", "")
+        .replace("(TM)", "")
+        .replace("®", "")
+        .replace("™", "");
+    let mut out = String::with_capacity(cleaned.len());
+    let mut prev_sp = false;
+    for ch in cleaned.trim().chars() {
+        if ch.is_whitespace() {
+            if !prev_sp {
+                out.push(' ');
+                prev_sp = true;
+            }
+        } else {
+            out.push(ch);
+            prev_sp = false;
+        }
+    }
+    out
+}
+
+fn parse_nvidia_smi_csv(raw: &str) -> Vec<GpuStat> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let cols: Vec<&str> = line.split(',').map(str::trim).collect();
+        if cols.len() < 4 {
+            continue;
+        }
+        let name = clean_gpu_name(cols[0]);
+        if name.is_empty() {
+            continue;
+        }
+        let util = cols[1].parse::<f32>().unwrap_or(0.0).round().clamp(0.0, 100.0) as u8;
+        let used_mb = cols[2].parse::<f32>().unwrap_or(0.0).max(0.0);
+        let total_mb = cols[3].parse::<f32>().unwrap_or(0.0).max(0.0);
+        let mem_used_gb = used_mb / 1024.0;
+        let mem_total_gb = total_mb / 1024.0;
+        out.push(GpuStat {
+            name,
+            util_percent: util,
+            mem_used_gb: mem_used_gb.min(mem_total_gb.max(mem_used_gb)),
+            mem_total_gb,
+            is_dedicated: total_mb >= 512.0,
+        });
+    }
+    out
+}
+
+fn read_trimmed(path: &Path) -> Option<String> {
+    fs::read_to_string(path).ok().map(|s| s.trim().to_string())
+}
+
+fn read_u64_file(path: &Path) -> Option<u64> {
+    read_trimmed(path)?.parse::<u64>().ok()
+}
+
+fn sample_gpus() -> Vec<GpuStat> {
+    let mut gpus = Vec::new();
+    let mut has_nvidia = false;
+
+    // 1. NVIDIA GPUs via nvidia-smi (exact live utilization & VRAM across all NVIDIA cards)
+    if let Ok(out) = Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=name,utilization.gpu,memory.used,memory.total",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+    {
+        if out.status.success() {
+            let parsed = parse_nvidia_smi_csv(&String::from_utf8_lossy(&out.stdout));
+            if !parsed.is_empty() {
+                has_nvidia = true;
+                gpus.extend(parsed);
+            }
+        }
+    }
+
+    // 2. AMD & Intel GPUs via Linux DRM sysfs (/sys/class/drm/card*) — 0 subprocesses!
+    let Ok(entries) = fs::read_dir("/sys/class/drm") else {
+        return gpus;
+    };
+    let mut card_paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|s| {
+                    s.starts_with("card")
+                        && !s.contains('-')
+                        && s[4..].chars().all(|c| c.is_ascii_digit())
+                })
+        })
+        .collect();
+    card_paths.sort();
+
+    let mut seen_pci: HashSet<String> = HashSet::new();
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+    for card in card_paths {
+        let dev = card.join("device");
+        let Some(vendor) = read_trimmed(&dev.join("vendor")).map(|v| v.to_lowercase()) else {
+            continue;
+        };
+        if vendor == "0x10de" && has_nvidia {
+            continue;
+        }
+        let pci_key = fs::canonicalize(&dev)
+            .ok()
+            .and_then(|p| p.to_str().map(str::to_string))
+            .unwrap_or_else(|| card.to_string_lossy().to_string());
+        if !seen_pci.insert(pci_key) {
+            continue;
+        }
+
+        let prod_name = read_trimmed(&dev.join("product_name"))
+            .filter(|s| !s.is_empty())
+            .map(|s| clean_gpu_name(&s));
+
+        if vendor == "0x1002" {
+            // AMD (amdgpu): direct kernel busy % + VRAM bytes
+            let util = read_u64_file(&dev.join("gpu_busy_percent"))
+                .unwrap_or(0)
+                .min(100) as u8;
+            let vram_used = read_u64_file(&dev.join("mem_info_vram_used")).unwrap_or(0);
+            let vram_total = read_u64_file(&dev.join("mem_info_vram_total")).unwrap_or(0);
+            let gtt_used = read_u64_file(&dev.join("mem_info_gtt_used")).unwrap_or(0);
+            let gtt_total = read_u64_file(&dev.join("mem_info_gtt_total")).unwrap_or(0);
+            let is_dedicated = vram_total >= 512 * 1024 * 1024;
+            let (used_b, total_b) = if is_dedicated || gtt_total == 0 {
+                (vram_used, vram_total)
+            } else {
+                (gtt_used.max(vram_used), gtt_total)
+            };
+            gpus.push(GpuStat {
+                name: prod_name.unwrap_or_else(|| "AMD Radeon Graphics".to_string()),
+                util_percent: util,
+                mem_used_gb: (used_b as f64 / GB) as f32,
+                mem_total_gb: (total_b as f64 / GB) as f32,
+                is_dedicated,
+            });
+        } else if vendor == "0x8086" {
+            // Intel (i915 / xe): frequency-based activity estimate + local VRAM if discrete Arc
+            let cur_mhz = read_u64_file(&card.join("gt_act_freq_mhz"))
+                .or_else(|| read_u64_file(&card.join("gt_cur_freq_mhz")))
+                .or_else(|| read_u64_file(&card.join("gt/gt0/rps_act_freq_mhz")))
+                .or_else(|| read_u64_file(&card.join("gt/gt0/rps_cur_freq_mhz")))
+                .unwrap_or(0);
+            let min_mhz = read_u64_file(&card.join("gt_min_freq_mhz"))
+                .or_else(|| read_u64_file(&card.join("gt/gt0/rps_min_freq_mhz")))
+                .unwrap_or(0);
+            let max_mhz = read_u64_file(&card.join("gt_max_freq_mhz"))
+                .or_else(|| read_u64_file(&card.join("gt/gt0/rps_max_freq_mhz")))
+                .unwrap_or(0);
+            let util = if max_mhz > min_mhz && cur_mhz > min_mhz {
+                (((cur_mhz - min_mhz) * 100) / (max_mhz - min_mhz)).min(100) as u8
+            } else {
+                0
+            };
+            let vram_total = read_u64_file(&dev.join("lmem_total_bytes")).unwrap_or(0);
+            let vram_used = read_u64_file(&dev.join("lmem_avail_bytes"))
+                .map(|avail| vram_total.saturating_sub(avail))
+                .unwrap_or(0);
+            gpus.push(GpuStat {
+                name: prod_name.unwrap_or_else(|| "Intel Graphics".to_string()),
+                util_percent: util,
+                mem_used_gb: (vram_used as f64 / GB) as f32,
+                mem_total_gb: (vram_total as f64 / GB) as f32,
+                is_dedicated: vram_total >= 512 * 1024 * 1024,
+            });
+        } else if vendor == "0x10de" {
+            gpus.push(GpuStat {
+                name: prod_name.unwrap_or_else(|| "NVIDIA GPU".to_string()),
+                util_percent: 0,
+                mem_used_gb: 0.0,
+                mem_total_gb: 0.0,
+                is_dedicated: true,
+            });
+        }
+    }
+
+    gpus
+}
+
 pub fn open_file_path(path: &str) {
     if !path.trim().is_empty() {
         let _ = std::process::Command::new("xdg-open").arg(path).spawn();
@@ -483,12 +670,13 @@ pub fn start_system_monitor(
                     } else {
                         (false, 100, true)
                     };
-                    let (cpu_percent, ram_percent, ram_used_gb, ram_total_gb) = if want_sys {
+                    let (cpu_percent, ram_percent, ram_used_gb, ram_total_gb, gpus) = if want_sys {
                         let c = cpu.sample();
                         let (rp, ru, rt) = read_memory();
-                        (c, rp, ru, rt)
+                        let gpus = sample_gpus();
+                        (c, rp, ru, rt, gpus)
                     } else {
-                        (0, 0, 0.0, 0.0)
+                        (0, 0, 0.0, 0.0, Vec::new())
                     };
                     let (camera_active, mic_active) = if want_priv {
                         (is_camera_active(), mic_cache.is_active())
@@ -504,7 +692,7 @@ pub fn start_system_monitor(
                         ram_percent,
                         ram_used_gb,
                         ram_total_gb,
-                        gpus: Vec::new(),
+                        gpus,
                         camera_active,
                         mic_active,
                     };
@@ -569,5 +757,22 @@ pub fn start_system_monitor(
         active_flag,
         battery_flag,
         privacy_flag,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_nvidia_smi_multi_gpu_csv() {
+        let sample = "NVIDIA GeForce RTX 4070, 34, 2048, 12288\nNVIDIA GeForce RTX 3060, 12, 512, 8192\n";
+        let gpus = parse_nvidia_smi_csv(sample);
+        assert_eq!(gpus.len(), 2);
+        assert_eq!(gpus[0].name, "NVIDIA GeForce RTX 4070");
+        assert_eq!(gpus[0].util_percent, 34);
+        assert!((gpus[0].mem_used_gb - 2.0).abs() < 0.01);
+        assert!((gpus[0].mem_total_gb - 12.0).abs() < 0.01);
+        assert_eq!(gpus[1].util_percent, 12);
     }
 }

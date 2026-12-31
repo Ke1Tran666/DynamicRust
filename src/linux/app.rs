@@ -8,9 +8,12 @@ use crate::renderer::{DirtyRect, NativeRenderer};
 use crate::system::{self, SystemController};
 use crate::tray::{TrayIcon, CMD_OPEN_STUDIO, CMD_QUIT, CMD_TOGGLE_VISIBLE};
 use crate::ui::{RectF, SystemHudKind, UiEffect, UiState, CANVAS_H, CANVAS_W};
+use crate::vpn::{self, VpnCommand, VpnController};
 use std::fs::{File, OpenOptions};
+use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -24,7 +27,51 @@ enum AppEvent {
     StatsUpdated,
     BrightnessChanged(u8),
     NotifUpdated,
+    VpnUpdated,
+    SpotifyAuthDone,
     TrayCmd(u32),
+}
+
+fn linux_copy_clipboard(text: &str) {
+    let candidates: &[(&str, &[&str])] = &[
+        ("wl-copy", &[]),
+        ("xclip", &["-selection", "clipboard"]),
+        ("xsel", &["--clipboard", "--input"]),
+    ];
+    for &(bin, args) in candidates {
+        if let Ok(mut child) = Command::new(bin)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            let _ = child.wait();
+            return;
+        }
+    }
+}
+
+fn linux_paste_clipboard() -> Option<String> {
+    let candidates: &[(&str, &[&str])] = &[
+        ("wl-paste", &["--no-newline"]),
+        ("xclip", &["-o", "-selection", "clipboard"]),
+        ("xsel", &["--clipboard", "--output"]),
+    ];
+    for &(bin, args) in candidates {
+        if let Ok(out) = Command::new(bin).args(args).output() {
+            if out.status.success() {
+                let txt = String::from_utf8_lossy(&out.stdout).into_owned();
+                if !txt.is_empty() {
+                    return Some(txt);
+                }
+            }
+        }
+    }
+    None
 }
 
 struct WakePipe {
@@ -157,12 +204,15 @@ struct CoreRuntime {
     lyrics_ctrl: LyricsController,
     notif_ctrl: NotificationController,
     sys_ctrl: SystemController,
+    vpn_ctrl: VpnController,
     audio_cmd: AudioCommander,
     volume_latest: Arc<Mutex<VolumeState>>,
     audio_devices_latest: Arc<Mutex<Vec<AudioDevice>>>,
     audio_devices_seeded: bool,
     _tray: TrayIcon,
     ev_rx: Receiver<AppEvent>,
+    ev_tx: Sender<AppEvent>,
+    wake_write_fd: RawFd,
     visible: bool,
     should_quit: bool,
     reposition_requested: bool,
@@ -223,6 +273,7 @@ impl CoreRuntime {
             cfg.show_battery,
             cfg.show_privacy_dots,
         );
+        let vpn_ctrl = vpn::start_vpn_service(make_wake(ev_tx.clone(), || AppEvent::VpnUpdated));
         let volume_latest = Arc::new(Mutex::new(VolumeState::default()));
         let audio_devices_latest = Arc::new(Mutex::new(Vec::<AudioDevice>::new()));
         let tx_vol = ev_tx.clone();
@@ -261,12 +312,15 @@ impl CoreRuntime {
             lyrics_ctrl,
             notif_ctrl,
             sys_ctrl,
+            vpn_ctrl,
             audio_cmd,
             volume_latest,
             audio_devices_latest,
             audio_devices_seeded: false,
             _tray: tray,
             ev_rx,
+            ev_tx,
+            wake_write_fd,
             visible: true,
             should_quit: false,
             reposition_requested: false,
@@ -365,6 +419,16 @@ impl CoreRuntime {
                     if let Some(b) = banner {
                         self.ui.on_notification(b);
                     }
+                }
+                AppEvent::VpnUpdated => {
+                    let snap = self.vpn_ctrl.latest.lock().ok().map(|s| s.clone());
+                    if let Some(s) = snap {
+                        self.ui.on_vpn_update(s);
+                    }
+                }
+                AppEvent::SpotifyAuthDone => {
+                    self.ui.spotify_connected = crate::spotify_auth::is_connected();
+                    self.ui.dirty = true;
                 }
                 AppEvent::TrayCmd(cmd) => match cmd {
                     CMD_TOGGLE_VISIBLE => {
@@ -555,15 +619,53 @@ impl CoreRuntime {
                     self.reposition_requested = true;
                     self.ui.dirty = true;
                 }
-                UiEffect::PasteFocusedField
-                | UiEffect::CopyText(_)
-                | UiEffect::SpotifyConnect
-                | UiEffect::SpotifyDisconnect
-                | UiEffect::VpnRefresh
-                | UiEffect::VpnConnectAuto
-                | UiEffect::VpnConnectServer(_)
-                | UiEffect::VpnCheckSteam
-                | UiEffect::VpnDisconnect => {}
+                UiEffect::PasteFocusedField => {
+                    if let Some(text) = linux_paste_clipboard() {
+                        self.ui.paste_into_focused_field(&text);
+                        self.ui.dirty = true;
+                    }
+                }
+                UiEffect::CopyText(text) => {
+                    linux_copy_clipboard(&text);
+                }
+                UiEffect::SpotifyConnect => {
+                    let cid = if self.ui.focused_field == Some(crate::ui::FieldId::SpotifyClientId)
+                    {
+                        self.ui.edit_buffer.trim().to_string()
+                    } else {
+                        self.ui.config.spotify_client_id.trim().to_string()
+                    };
+                    if !cid.is_empty() {
+                        self.ui.config.spotify_client_id = cid.clone();
+                        self.ui.focused_field = None;
+                        let _ = config::save_config(&self.ui.config);
+                        let tx = self.ev_tx.clone();
+                        let wfd = self.wake_write_fd;
+                        crate::spotify_auth::start_oauth_login(
+                            cid,
+                            Box::new(move |_| {
+                                let _ = tx.send(AppEvent::SpotifyAuthDone);
+                                let b = [1u8];
+                                unsafe {
+                                    let _ = libc::write(wfd, b.as_ptr() as *const _, 1);
+                                }
+                            }),
+                        );
+                    }
+                }
+                UiEffect::SpotifyDisconnect => {
+                    crate::spotify_auth::disconnect();
+                    self.ui.spotify_connected = false;
+                    self.ui.spotify_liked_local = None;
+                    self.ui.dirty = true;
+                }
+                UiEffect::VpnRefresh => self.vpn_ctrl.send(VpnCommand::Refresh),
+                UiEffect::VpnConnectAuto => self.vpn_ctrl.send(VpnCommand::ConnectAuto),
+                UiEffect::VpnConnectServer(srv) => {
+                    self.vpn_ctrl.send(VpnCommand::ConnectServer(srv))
+                }
+                UiEffect::VpnCheckSteam => self.vpn_ctrl.send(VpnCommand::CheckSteam),
+                UiEffect::VpnDisconnect => self.vpn_ctrl.send(VpnCommand::Disconnect),
             }
         }
     }

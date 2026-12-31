@@ -183,11 +183,17 @@ pub struct Strings {
     pub privacy_dots_sub: &'static str,
     pub notif_title: &'static str,
     pub notif_sub: &'static str,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub hide_native_notif_title: &'static str,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub hide_native_notif_sub: &'static str,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub hide_native_vol_title: &'static str,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub hide_native_vol_sub: &'static str,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub hide_native_bright_title: &'static str,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub hide_native_bright_sub: &'static str,
     pub notif_duration_title: &'static str,
     pub fullscreen_hide_title: &'static str,

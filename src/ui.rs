@@ -146,6 +146,8 @@ pub enum WidgetAction {
     MediaLike,
     MediaSwitch,
     MediaTabSwitch,
+    ToggleMediaLauncher,
+    LaunchMediaUrl(&'static str),
     ActivateMediaSource,
     CloseMediaTab,
     ToggleMute,
@@ -204,8 +206,11 @@ pub enum WidgetAction {
     ToggleBattery,
     TogglePrivacyDots,
     ToggleNotifications,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     ToggleHideNativeNotifications,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     ToggleHideNativeVolumeFlyout,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     ToggleHideNativeBrightnessFlyout,
     OpenNotif,
     DismissNotif,
@@ -317,6 +322,7 @@ pub struct UiState {
     pub expanded: bool,
     pub settings_open: bool,
     pub audio_picker_open: bool,
+    pub media_launcher_open: bool,
     pub picker_scroll_y: f32,
     pub picker_max_scroll: f32,
     pub studio_tab: StudioTab,
@@ -462,6 +468,7 @@ impl UiState {
             expanded: init_expanded,
             settings_open: false,
             audio_picker_open: false,
+            media_launcher_open: false,
             picker_scroll_y: 0.0,
             picker_max_scroll: 0.0,
             studio_tab: StudioTab::Engine,
@@ -850,6 +857,7 @@ impl UiState {
         self.expanded = true;
         self.settings_open = false;
         self.audio_picker_open = false;
+        self.media_launcher_open = false;
         self.expanded_panel = ExpandedPanel::Shelf;
         // If Explorer drag capture prevented hover tracking (or cursor left on drop), schedule a
         // graceful auto-collapse so the File Shelf NEVER gets permanently stuck expanded!
@@ -1301,6 +1309,8 @@ impl UiState {
                     let picker_extra = if self.audio_picker_open {
                         let count = self.audio_devices.len().clamp(1, 5) as f32;
                         34.0 + count * 34.0 + 10.0
+                    } else if self.media_launcher_open && !self.media.has_session {
+                        46.0
                     } else {
                         0.0
                     };
@@ -1700,6 +1710,7 @@ impl UiState {
                 {
                     self.expanded = false;
                     self.audio_picker_open = false;
+                    self.media_launcher_open = false;
                     self.idle_trim_at = Some(now + std::time::Duration::from_millis(1200));
                     self.dirty = true;
                 }
@@ -1908,6 +1919,7 @@ impl UiState {
                 // Instant 0ms collapse the exact moment cursor exits Dynamic Island border!
                 self.expanded = false;
                 self.audio_picker_open = false;
+                self.media_launcher_open = false;
                 self.idle_trim_at = Some(Instant::now() + std::time::Duration::from_millis(1200));
             } else if self.config.auto_collapse_ms > 0 {
                 self.collapse_at = Some(
@@ -2143,6 +2155,16 @@ impl UiState {
                 WidgetAction::MediaTabSwitch => {
                     effects.push(UiEffect::MediaCmd(MediaCommand::SwitchBrowserTab(1)))
                 }
+                WidgetAction::ToggleMediaLauncher => {
+                    self.media_launcher_open = !self.media_launcher_open;
+                    if self.media_launcher_open {
+                        self.audio_picker_open = false;
+                    }
+                }
+                WidgetAction::LaunchMediaUrl(url) => {
+                    self.media_launcher_open = false;
+                    effects.push(UiEffect::OpenFilePath(url.to_string()));
+                }
                 WidgetAction::ActivateMediaSource => {
                     effects.push(UiEffect::ActivateMediaSource);
                 }
@@ -2152,6 +2174,9 @@ impl UiState {
                 WidgetAction::ToggleMute => effects.push(UiEffect::ToggleMute),
                 WidgetAction::ToggleAudioPicker => {
                     self.audio_picker_open = !self.audio_picker_open;
+                    if self.audio_picker_open {
+                        self.media_launcher_open = false;
+                    }
                     self.picker_scroll_y = 0.0;
                     if self.audio_picker_open {
                         effects.push(UiEffect::RefreshAudioDevices);
@@ -2167,6 +2192,7 @@ impl UiState {
                     self.expanded = true;
                     self.settings_open = true;
                     self.audio_picker_open = false;
+                    self.media_launcher_open = false;
                     self.scroll_y = 0.0;
                 }
                 WidgetAction::CloseStudio => {
@@ -2178,6 +2204,7 @@ impl UiState {
                     self.settings_open = false;
                     self.expanded = false;
                     self.audio_picker_open = false;
+                    self.media_launcher_open = false;
                     self.focused_field = None;
                     self.idle_trim_at = Some(Instant::now() + std::time::Duration::from_millis(1200));
                     effects.push(UiEffect::SetFocusable(false));
@@ -2368,6 +2395,7 @@ impl UiState {
                 }
                 WidgetAction::SelectExpandedPanel(panel) => {
                     self.audio_picker_open = false;
+                    self.media_launcher_open = false;
                     self.expanded_panel = panel;
                     if panel == ExpandedPanel::Notifications {
                         self.mark_notifications_read();
@@ -2646,6 +2674,7 @@ impl UiState {
             if !self.hovered && !self.settings_open && self.config.instant_collapse {
                 self.expanded = false;
                 self.audio_picker_open = false;
+                self.media_launcher_open = false;
                 self.idle_trim_at = Some(Instant::now() + std::time::Duration::from_millis(1200));
             }
             self.dirty = true;
@@ -7284,7 +7313,8 @@ impl UiState {
             w: badge_w,
             h: badge_h,
         };
-        let badge_hov = self.media.has_session && badge_rect.contains(self.mouse_x, self.mouse_y);
+        let badge_hov = badge_rect.contains(self.mouse_x, self.mouse_y);
+        let badge_active = !self.media.has_session && self.media_launcher_open;
         r.draw_glass_pill_btn(
             meta_x,
             art_y,
@@ -7292,7 +7322,7 @@ impl UiState {
             badge_h,
             badge_h * 0.5,
             badge_hov,
-            false,
+            badge_active,
             accent,
         );
         r.draw_text(
@@ -7309,6 +7339,7 @@ impl UiState {
             crisp,
         );
         if self.media.has_session {
+            self.media_launcher_open = false;
             self.widgets.push(HitItem {
                 rect: badge_rect,
                 action: WidgetAction::ActivateMediaSource,
@@ -7344,6 +7375,11 @@ impl UiState {
                     action: WidgetAction::CloseMediaTab,
                 });
             }
+        } else {
+            self.widgets.push(HitItem {
+                rect: badge_rect,
+                action: WidgetAction::ToggleMediaLauncher,
+            });
         }
 
         let title = if self.media.has_session {
@@ -8540,6 +8576,66 @@ impl UiState {
                 }
             }
             r.pop_rect_clip();
+        } else if self.media_launcher_open && !self.media.has_session && picker_avail > 24.0 {
+            let bar_w = (cw - pad_x - pad_r).max(80.0);
+            r.fill_rounded_rect(
+                cx + pad_x,
+                picker_top,
+                bar_w,
+                1.0,
+                0.5,
+                Rgba::new(1.0, 1.0, 1.0, 0.16),
+            );
+            const SOURCES: [(&str, &str, Rgba); 5] = [
+                ("YouTube", "https://www.youtube.com", Rgba::u8(255, 69, 58, 1.0)),
+                ("YT Music", "https://music.youtube.com", Rgba::u8(255, 45, 85, 1.0)),
+                ("Spotify", "https://open.spotify.com", Rgba::u8(29, 185, 84, 1.0)),
+                ("SoundCloud", "https://soundcloud.com", Rgba::u8(255, 107, 0, 1.0)),
+                ("Zing MP3", "https://zingmp3.vn", Rgba::u8(168, 85, 247, 1.0)),
+            ];
+            let gap = 5.0;
+            let btn_h = 26.0;
+            let btn_y = picker_top + 10.0;
+            let n = SOURCES.len() as f32;
+            let btn_w = ((bar_w - gap * (n - 1.0)) / n).max(48.0);
+            for (idx, (label, url, dot_col)) in SOURCES.iter().enumerate() {
+                let bx = cx + pad_x + (idx as f32) * (btn_w + gap);
+                let rect = RectF {
+                    x: bx,
+                    y: btn_y,
+                    w: btn_w,
+                    h: btn_h,
+                };
+                let hov = rect.contains(self.mouse_x, self.mouse_y);
+                r.draw_glass_pill_btn(
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                    btn_h * 0.5,
+                    hov,
+                    false,
+                    *dot_col,
+                );
+                r.fill_circle(rect.x + 9.0, rect.y + btn_h * 0.5, 3.0, *dot_col);
+                r.draw_text(
+                    label,
+                    rect.x + 14.0,
+                    rect.y,
+                    (rect.w - 17.0).max(20.0),
+                    rect.h,
+                    family,
+                    9.8 * fscale,
+                    600,
+                    Rgba::new(1.0, 1.0, 1.0, if hov { 1.0 } else { 0.90 }),
+                    TextAlign::Center,
+                    crisp,
+                );
+                self.widgets.push(HitItem {
+                    rect,
+                    action: WidgetAction::LaunchMediaUrl(url),
+                });
+            }
         }
         draw_page_dots(r, &mut self.widgets, ExpandedPanel::Media);
     }
@@ -10014,24 +10110,27 @@ impl UiState {
                 );
 
                 if notif_on {
-                    let hide_native = self.config.hide_native_notifications;
-                    y = self.draw_toggle_row(
-                        r,
-                        inner_x,
-                        y,
-                        row_w,
-                        view_y,
-                        view_h,
-                        tr.hide_native_notif_title,
-                        tr.hide_native_notif_sub,
-                        hide_native,
-                        WidgetAction::ToggleHideNativeNotifications,
-                        accent,
-                        family,
-                        fscale,
-                        base_w,
-                        crisp,
-                    );
+                    #[cfg(target_os = "windows")]
+                    {
+                        let hide_native = self.config.hide_native_notifications;
+                        y = self.draw_toggle_row(
+                            r,
+                            inner_x,
+                            y,
+                            row_w,
+                            view_y,
+                            view_h,
+                            tr.hide_native_notif_title,
+                            tr.hide_native_notif_sub,
+                            hide_native,
+                            WidgetAction::ToggleHideNativeNotifications,
+                            accent,
+                            family,
+                            fscale,
+                            base_w,
+                            crisp,
+                        );
+                    }
 
                     let secs = ((self.config.notif_duration_ms + 500) / 1000).clamp(2, 15);
                     let nd_sub = i18n::notif_duration_sub(lang, secs);
@@ -10172,43 +10271,46 @@ impl UiState {
                     crisp,
                 );
 
-                let hide_vol_flyout = self.config.hide_native_volume_flyout;
-                y = self.draw_toggle_row(
-                    r,
-                    inner_x,
-                    y,
-                    row_w,
-                    view_y,
-                    view_h,
-                    tr.hide_native_vol_title,
-                    tr.hide_native_vol_sub,
-                    hide_vol_flyout,
-                    WidgetAction::ToggleHideNativeVolumeFlyout,
-                    accent,
-                    family,
-                    fscale,
-                    base_w,
-                    crisp,
-                );
+                #[cfg(target_os = "windows")]
+                {
+                    let hide_vol_flyout = self.config.hide_native_volume_flyout;
+                    y = self.draw_toggle_row(
+                        r,
+                        inner_x,
+                        y,
+                        row_w,
+                        view_y,
+                        view_h,
+                        tr.hide_native_vol_title,
+                        tr.hide_native_vol_sub,
+                        hide_vol_flyout,
+                        WidgetAction::ToggleHideNativeVolumeFlyout,
+                        accent,
+                        family,
+                        fscale,
+                        base_w,
+                        crisp,
+                    );
 
-                let hide_bright_flyout = self.config.hide_native_brightness_flyout;
-                y = self.draw_toggle_row(
-                    r,
-                    inner_x,
-                    y,
-                    row_w,
-                    view_y,
-                    view_h,
-                    tr.hide_native_bright_title,
-                    tr.hide_native_bright_sub,
-                    hide_bright_flyout,
-                    WidgetAction::ToggleHideNativeBrightnessFlyout,
-                    accent,
-                    family,
-                    fscale,
-                    base_w,
-                    crisp,
-                );
+                    let hide_bright_flyout = self.config.hide_native_brightness_flyout;
+                    y = self.draw_toggle_row(
+                        r,
+                        inner_x,
+                        y,
+                        row_w,
+                        view_y,
+                        view_h,
+                        tr.hide_native_bright_title,
+                        tr.hide_native_bright_sub,
+                        hide_bright_flyout,
+                        WidgetAction::ToggleHideNativeBrightnessFlyout,
+                        accent,
+                        family,
+                        fscale,
+                        base_w,
+                        crisp,
+                    );
+                }
 
                 let ghost_on = self.config.ghost_mode;
                 y = self.draw_toggle_row(

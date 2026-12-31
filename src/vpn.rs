@@ -1019,7 +1019,513 @@ mod platform {
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(not(target_os = "windows"))]
+mod platform {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::process::{Child, Command};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const VPN_PROFILE_NAME: &str = "OrbiBarVPN";
+
+    fn curl_get(url: &str, timeout_secs: u32) -> Result<String, String> {
+        let out = Command::new("curl")
+            .args([
+                "-fsSL",
+                "--max-time",
+                &timeout_secs.to_string(),
+                "--connect-timeout",
+                &timeout_secs.min(5).to_string(),
+                url,
+            ])
+            .output()
+            .map_err(|e| format!("curl unavailable: {e}"))?;
+        if !out.status.success() {
+            return Err("HTTP request failed".to_string());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    fn curl_head_ok(url: &str, timeout_secs: u32) -> bool {
+        Command::new("curl")
+            .args([
+                "-fsS",
+                "-I",
+                "-L",
+                "--max-time",
+                &timeout_secs.to_string(),
+                "--connect-timeout",
+                &timeout_secs.min(4).to_string(),
+                "-o",
+                "/dev/null",
+                url,
+            ])
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    fn fetch_public_ip() -> (String, String) {
+        if let Ok(body) = curl_get(
+            "http://ip-api.com/json/?fields=status,countryCode,query",
+            4,
+        ) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+                let ip = v
+                    .get("query")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let cc = v
+                    .get("countryCode")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_uppercase();
+                if !ip.is_empty() {
+                    return (ip, cc);
+                }
+            }
+        }
+        if let Ok(body) = curl_get("https://api.ipify.org/", 4) {
+            let ip = body.trim().to_string();
+            if is_valid_ipv4(&ip) {
+                return (ip, String::new());
+            }
+        }
+        (String::new(), String::new())
+    }
+
+    fn fetch_vpngate_servers() -> Result<VpnDirectory, String> {
+        let body = curl_get("https://www.vpngate.net/api/iphone/", 10)
+            .or_else(|_| curl_get("http://www.vpngate.net/api/iphone/", 10))?;
+        let parsed = parse_vpngate_csv(&body);
+        if parsed.0.is_empty() {
+            return Err("No VPN servers returned".to_string());
+        }
+        Ok(parsed)
+    }
+
+    fn check_steam_reachability() -> SteamCheckStatus {
+        let h_store =
+            std::thread::spawn(|| curl_head_ok("https://store.steampowered.com/", 5));
+        let h_workshop =
+            std::thread::spawn(|| curl_head_ok("https://steamcommunity.com/workshop/", 5));
+        let store_ok = h_store.join().unwrap_or(false);
+        let workshop_ok = h_workshop.join().unwrap_or(false);
+        match (store_ok, workshop_ok) {
+            (true, true) => SteamCheckStatus::Ready,
+            (true, false) => SteamCheckStatus::PartialStore,
+            _ => SteamCheckStatus::Blocked,
+        }
+    }
+
+    fn write_ovpn_temp(ovpn_b64: &str) -> Result<PathBuf, String> {
+        let raw = base64_decode(ovpn_b64);
+        if raw.is_empty() {
+            return Err("Server missing OpenVPN config".to_string());
+        }
+        let dir = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let path = dir.join("orbibar-vpn.ovpn");
+        fs::write(&path, &raw).map_err(|e| format!("Failed writing ovpn: {e}"))?;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        Ok(path)
+    }
+
+    fn find_openvpn_bin() -> Option<&'static str> {
+        let candidates: &[&str] = if cfg!(target_os = "macos") {
+            &[
+                "/opt/homebrew/sbin/openvpn",
+                "/usr/local/sbin/openvpn",
+                "openvpn",
+            ]
+        } else {
+            &["/usr/sbin/openvpn", "/usr/bin/openvpn", "openvpn"]
+        };
+        for &bin in candidates {
+            if Command::new(bin).arg("--version").output().is_ok() {
+                return Some(bin);
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    fn query_nm_connected() -> bool {
+        Command::new("nmcli")
+            .args(["-t", "-f", "NAME", "connection", "show", "--active"])
+            .output()
+            .is_ok_and(|o| {
+                o.status.success()
+                    && String::from_utf8_lossy(&o.stdout)
+                        .lines()
+                        .any(|l| l.trim() == VPN_PROFILE_NAME)
+            })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn query_scutil_connected() -> bool {
+        Command::new("/usr/sbin/scutil")
+            .args(["--nc", "status", VPN_PROFILE_NAME])
+            .output()
+            .is_ok_and(|o| {
+                let s = String::from_utf8_lossy(&o.stdout);
+                s.lines()
+                    .next()
+                    .is_some_and(|l| l.trim().eq_ignore_ascii_case("Connected"))
+            })
+    }
+
+    fn disconnect_unix(ovpn_child: &mut Option<Child>) {
+        if let Some(mut child) = ovpn_child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = Command::new("nmcli")
+                .args(["connection", "down", VPN_PROFILE_NAME])
+                .output();
+            let _ = Command::new("nmcli")
+                .args(["connection", "delete", VPN_PROFILE_NAME])
+                .output();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = Command::new("/usr/sbin/scutil")
+                .args(["--nc", "stop", VPN_PROFILE_NAME])
+                .output();
+        }
+    }
+
+    fn dial_server_unix(
+        srv: &VpnServer,
+        ovpn_child: &mut Option<Child>,
+    ) -> Result<&'static str, String> {
+        disconnect_unix(ovpn_child);
+
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(ovpn_path) = write_ovpn_temp(&srv.ovpn_b64) {
+                let path_str = ovpn_path.to_string_lossy().to_string();
+                let nm_import = Command::new("nmcli")
+                    .args(["connection", "import", "type", "openvpn", "file", &path_str])
+                    .output();
+                if let Ok(out) = nm_import {
+                    if out.status.success() {
+                        let stdout = String::from_utf8_lossy(&out.stdout);
+                        let imported_name = stdout
+                            .split('\'')
+                            .nth(1)
+                            .unwrap_or("orbibar-vpn")
+                            .to_string();
+                        let _ = Command::new("nmcli")
+                            .args([
+                                "connection",
+                                "modify",
+                                &imported_name,
+                                "connection.id",
+                                VPN_PROFILE_NAME,
+                                "ipv4.dns",
+                                "1.1.1.1 8.8.8.8",
+                                "ipv4.ignore-auto-dns",
+                                "yes",
+                            ])
+                            .output();
+                        let up = Command::new("nmcli")
+                            .args(["connection", "up", VPN_PROFILE_NAME])
+                            .output();
+                        if let Ok(up_out) = up {
+                            if up_out.status.success() {
+                                return Ok("OpenVPN");
+                            }
+                        }
+                        let _ = Command::new("nmcli")
+                            .args(["connection", "delete", VPN_PROFILE_NAME])
+                            .output();
+                    }
+                }
+
+                if let Some(bin) = find_openvpn_bin() {
+                    let child = Command::new(bin)
+                        .args(["--config", &path_str, "--connect-retry-max", "1"])
+                        .spawn()
+                        .map_err(|e| format!("openvpn failed: {e}"))?;
+                    *ovpn_child = Some(child);
+                    std::thread::sleep(Duration::from_secs(3));
+                    if let Some(ref mut c) = ovpn_child {
+                        if let Ok(Some(_)) = c.try_wait() {
+                            *ovpn_child = None;
+                            return Err("OpenVPN exited (needs NetworkManager or root)".to_string());
+                        }
+                    }
+                    return Ok("OpenVPN");
+                }
+            }
+            Err("Install network-manager-openvpn or openvpn".to_string())
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            // 1. Native macOS Network Extension / L2TP / IKEv2 service named `OrbiBarVPN` if configured
+            let sc = Command::new("/usr/sbin/scutil")
+                .args(["--nc", "start", VPN_PROFILE_NAME])
+                .output();
+            if let Ok(out) = sc {
+                if out.status.success() {
+                    for _ in 0..8 {
+                        if query_scutil_connected() {
+                            return Ok("macOS VPN");
+                        }
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                }
+            }
+            // 2. Fallback: OpenVPN CLI via Homebrew with live VPNGate .ovpn profile
+            if let (Some(bin), Ok(ovpn_path)) =
+                (find_openvpn_bin(), write_ovpn_temp(&srv.ovpn_b64))
+            {
+                let path_str = ovpn_path.to_string_lossy().to_string();
+                let child = Command::new(bin)
+                    .args(["--config", &path_str, "--connect-retry-max", "1"])
+                    .spawn()
+                    .map_err(|e| format!("openvpn failed: {e}"))?;
+                *ovpn_child = Some(child);
+                std::thread::sleep(Duration::from_secs(3));
+                if let Some(ref mut c) = ovpn_child {
+                    if let Ok(Some(_)) = c.try_wait() {
+                        *ovpn_child = None;
+                        return Err("OpenVPN needs elevated utun permission".to_string());
+                    }
+                }
+                return Ok("OpenVPN");
+            }
+            Err("Add 'OrbiBarVPN' in System Settings or brew install openvpn".to_string())
+        }
+    }
+
+    fn publish(
+        latest: &Arc<Mutex<VpnSnapshot>>,
+        wake_ui: &Arc<dyn Fn() + Send + Sync>,
+        snap: &VpnSnapshot,
+    ) {
+        if let Ok(mut g) = latest.lock() {
+            *g = snap.clone();
+        }
+        wake_ui();
+    }
+
+    pub fn start_vpn_service(wake_ui: Arc<dyn Fn() + Send + Sync>) -> VpnController {
+        let latest = Arc::new(Mutex::new(VpnSnapshot::default()));
+        let (cmd_tx, cmd_rx) = mpsc::channel::<VpnCommand>();
+        let latest_bg = latest.clone();
+
+        let _ = std::thread::Builder::new()
+            .name("vpn-svc-unix".to_string())
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                let mut snap = VpnSnapshot::default();
+                let mut ovpn_child: Option<Child> = None;
+
+                while let Ok(cmd) = cmd_rx.recv() {
+                    match cmd {
+                        VpnCommand::Refresh => {
+                            snap.loading_servers = true;
+                            snap.status_detail.clear();
+                            publish(&latest_bg, &wake_ui, &snap);
+
+                            let active = {
+                                let child_alive = ovpn_child
+                                    .as_mut()
+                                    .is_some_and(|c| c.try_wait().ok().flatten().is_none());
+                                #[cfg(target_os = "linux")]
+                                let os_on = query_nm_connected();
+                                #[cfg(target_os = "macos")]
+                                let os_on = query_scutil_connected();
+                                child_alive || os_on
+                            };
+                            if active {
+                                snap.status = VpnStatus::Connected;
+                            } else if snap.status == VpnStatus::Connected {
+                                snap.status = VpnStatus::Disconnected;
+                                snap.active_server = None;
+                                snap.active_protocol.clear();
+                            }
+
+                            let (ip, cc) = fetch_public_ip();
+                            if !ip.is_empty() {
+                                snap.public_ip = ip;
+                                snap.public_country = cc;
+                            }
+                            match fetch_vpngate_servers() {
+                                Ok((servers, countries)) => {
+                                    snap.servers = servers;
+                                    snap.countries = countries;
+                                }
+                                Err(e) => {
+                                    if snap.servers.is_empty() {
+                                        snap.status_detail = e;
+                                    }
+                                }
+                            }
+                            snap.loading_servers = false;
+                            publish(&latest_bg, &wake_ui, &snap);
+                        }
+                        VpnCommand::ConnectAuto => {
+                            if snap.servers.is_empty() {
+                                snap.status = VpnStatus::Connecting;
+                                snap.active_mode_auto = true;
+                                snap.status_detail = "Loading servers...".to_string();
+                                publish(&latest_bg, &wake_ui, &snap);
+                                if let Ok((servers, countries)) = fetch_vpngate_servers() {
+                                    snap.servers = servers;
+                                    snap.countries = countries;
+                                }
+                            }
+                            let candidates = rank_auto_candidates(&snap.servers, 4);
+                            if candidates.is_empty() {
+                                snap.status = VpnStatus::Error;
+                                snap.status_detail = "No VPN servers available".to_string();
+                                publish(&latest_bg, &wake_ui, &snap);
+                                continue;
+                            }
+                            snap.status = VpnStatus::Connecting;
+                            snap.active_mode_auto = true;
+                            snap.steam_status = SteamCheckStatus::Unknown;
+                            publish(&latest_bg, &wake_ui, &snap);
+
+                            let mut connected: Option<(VpnServer, &'static str)> = None;
+                            let mut last_err = String::new();
+                            for srv in candidates {
+                                snap.active_server = Some(srv.clone());
+                                snap.status_detail =
+                                    format!("Auto · {} ({})...", srv.country_code, srv.ip);
+                                publish(&latest_bg, &wake_ui, &snap);
+                                match dial_server_unix(&srv, &mut ovpn_child) {
+                                    Ok(proto) => {
+                                        connected = Some((srv, proto));
+                                        break;
+                                    }
+                                    Err(e) => last_err = e,
+                                }
+                            }
+                            if let Some((srv, proto)) = connected {
+                                snap.status = VpnStatus::Connected;
+                                snap.active_protocol = proto.to_string();
+                                snap.status_detail.clear();
+                                let (ip, cc) = fetch_public_ip();
+                                snap.public_ip = if ip.is_empty() { srv.ip.clone() } else { ip };
+                                snap.public_country = if cc.is_empty() {
+                                    srv.country_code.clone()
+                                } else {
+                                    cc
+                                };
+                                snap.steam_status = SteamCheckStatus::Checking;
+                                publish(&latest_bg, &wake_ui, &snap);
+                                snap.steam_status = check_steam_reachability();
+                            } else {
+                                snap.status = VpnStatus::Error;
+                                snap.active_server = None;
+                                snap.active_protocol.clear();
+                                snap.status_detail = last_err;
+                            }
+                            publish(&latest_bg, &wake_ui, &snap);
+                        }
+                        VpnCommand::ConnectServer(srv) => {
+                            snap.status = VpnStatus::Connecting;
+                            snap.active_mode_auto = false;
+                            snap.active_server = Some(srv.clone());
+                            snap.steam_status = SteamCheckStatus::Unknown;
+                            snap.status_detail = format!("{} · {}...", srv.country_code, srv.ip);
+                            publish(&latest_bg, &wake_ui, &snap);
+
+                            match dial_server_unix(&srv, &mut ovpn_child) {
+                                Ok(proto) => {
+                                    snap.status = VpnStatus::Connected;
+                                    snap.active_protocol = proto.to_string();
+                                    snap.status_detail.clear();
+                                    let (ip, cc) = fetch_public_ip();
+                                    snap.public_ip =
+                                        if ip.is_empty() { srv.ip.clone() } else { ip };
+                                    snap.public_country = if cc.is_empty() {
+                                        srv.country_code.clone()
+                                    } else {
+                                        cc
+                                    };
+                                    snap.steam_status = SteamCheckStatus::Checking;
+                                    publish(&latest_bg, &wake_ui, &snap);
+                                    snap.steam_status = check_steam_reachability();
+                                }
+                                Err(e) => {
+                                    snap.status = VpnStatus::Error;
+                                    snap.active_protocol.clear();
+                                    snap.status_detail = e;
+                                }
+                            }
+                            publish(&latest_bg, &wake_ui, &snap);
+                        }
+                        VpnCommand::CheckSteam => {
+                            snap.steam_status = SteamCheckStatus::Checking;
+                            publish(&latest_bg, &wake_ui, &snap);
+                            snap.steam_status = check_steam_reachability();
+                            publish(&latest_bg, &wake_ui, &snap);
+                        }
+                        VpnCommand::Disconnect => {
+                            snap.status = VpnStatus::Disconnecting;
+                            snap.status_detail.clear();
+                            publish(&latest_bg, &wake_ui, &snap);
+                            disconnect_unix(&mut ovpn_child);
+                            snap.active_server = None;
+                            snap.active_protocol.clear();
+                            snap.steam_status = SteamCheckStatus::Unknown;
+                            snap.status = VpnStatus::Disconnected;
+                            let (ip, cc) = fetch_public_ip();
+                            if !ip.is_empty() {
+                                snap.public_ip = ip;
+                                snap.public_country = cc;
+                            }
+                            publish(&latest_bg, &wake_ui, &snap);
+                        }
+                    }
+                }
+                disconnect_unix(&mut ovpn_child);
+            });
+
+        VpnController { latest, cmd_tx }
+    }
+}
+
+/// Minimal dependency-free standard Base64 decoder for VPNGate `.ovpn` blobs.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn base64_decode(input: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity((input.len() * 3) / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    for b in input.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            _ => continue,
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    out
+}
+
 pub use platform::start_vpn_service;
 
 #[cfg(test)]
@@ -1115,5 +1621,12 @@ NETCOMPONENTS=\r\nms_msclient=1\r\n";
         assert!(patched.contains("DisableClassBasedDefaultRoute=1\r\n"));
         assert!(patched.contains("ShareMsFilePrint=0\r\n"));
         assert!(patched.contains("BindMsNetClient=0\r\n"));
+    }
+
+    #[test]
+    fn decodes_standard_base64_ovpn_payload() {
+        assert_eq!(base64_decode("Y2xpZW50CmRldiB0dW4K"), b"client\ndev tun\n");
+        assert_eq!(base64_decode("YWJj"), b"abc");
+        assert_eq!(base64_decode("YWJ\nj"), b"abc");
     }
 }
